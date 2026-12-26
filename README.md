@@ -4,7 +4,7 @@ Schedule Home Assistant Core, Supervisor, apps, OS and HACS or Marketplace updat
 
 [![Add this repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fdobrac%2Fha-update-window)
 
-**Experimental community app.** **Automatic installs are enabled by default in v0.2.0.** Offline tests simulate Home Assistant. Review your backup settings and device requirements before allowing unattended updates. A Home Assistant backup cannot restore device firmware.
+**Experimental community app.** **Automatic installs are enabled by default.** Offline tests simulate Home Assistant. Review your backup settings and device requirements before allowing unattended updates. A Home Assistant backup cannot restore device firmware.
 
 ## Install on Home Assistant OS
 
@@ -17,7 +17,11 @@ The default policy waits **48 hours** after first seeing each offer, then starts
 
 **Upgrading from 0.1.0?** Check saved options after upgrading. To use the new policy, apply the [default configuration](update_window/DOCS.md#default-configuration), preserving any custom sensor IDs, exclusions, firmware selections and recovery counter.
 
-This package requires the Home Assistant Core API, which grants the app administrator-level access through the Supervisor proxy. It uses no external service at runtime and opens no network ports. The updater does not request the Docker socket, host mounts or a Supervisor manager role.
+This package requires the Home Assistant Core API, which grants the app administrator-level access through the Supervisor proxy. The control panel runs behind Home Assistant ingress with no port published to the host. The updater does not request the Docker socket, host mounts or a Supervisor manager role.
+
+## Run now
+
+Open **Update Window → Open Web UI** and choose **Test run** to inspect the entire queue without applying changes. To test real upgrades immediately, tick **Skip the 48-hour delay for this run only**, check the list, and choose **Run now → Start updates**. The run uses your existing backup checks and restart policy. [Manual workflow and stop controls](update_window/DOCS.md#run-the-full-workflow-manually).
 
 ## Check the source
 

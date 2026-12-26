@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Update Window</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f7f8;--card:white;--ink:#172b35;--muted:#526874;--edge:#dce5e8;--accent:#006e69;--chip:#e0f5ef;--warn:#9a440b}
+@media(prefers-color-scheme:dark){:root{--bg:#10191e;--card:#1b282e;--ink:#edf6f6;--muted:#b1c6cc;--edge:#35464e;--accent:#76e3d3;--chip:#163d3c;--warn:#ffb882}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{width:min(680px,100%);margin:0 auto;padding:clamp(16px,5vw,36px) 16px}
+header,.row,.actions{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{margin-bottom:20px}header strong{display:flex;align-items:center;gap:10px;font-size:18px}
+svg{color:var(--accent);flex:none}
+section,dialog{background:var(--card);border:1px solid var(--edge);border-radius:18px;padding:clamp(16px,4vw,26px);color:inherit;box-shadow:0 3px 12px #11263306}
+section+section{margin-top:16px}
+h1,h2,p{margin:0}h1{font-size:clamp(24px,5vw,30px);letter-spacing:-.7px}h2{font-size:18px}p,small{color:var(--muted);overflow-wrap:anywhere}p{margin-top:7px}
+label{display:flex;align-items:center;gap:12px;cursor:pointer;margin:20px 0}
+input{width:21px;height:21px;accent-color:#00766e;margin:0;flex:none}
+button{color:var(--accent);font:600 15px system-ui;cursor:pointer;padding:12px 17px;border-radius:11px;border:1px solid var(--edge);background:var(--card);min-height:46px}
+button.primary{background:#00756e;color:white;border-color:#00756e;flex:1}
+button:hover:enabled{filter:brightness(.92)}button:disabled{opacity:.5;cursor:default}
+.badge{color:var(--accent);background:var(--chip);padding:5px 12px;border-radius:30px;font-weight:650;font-size:13px}
+ol{list-style:none;padding:0;margin:6px 0 0}
+li{padding:14px 0;border-bottom:1px solid var(--edge);overflow-wrap:anywhere}li:last-child{border:0}li small{display:block;font-variant-numeric:tabular-nums}
+#info,#last,#note,#error{font-size:14px}#error,#warning{color:var(--warn)}
+#live{margin-bottom:16px;border:1px solid var(--accent)}
+#stop{margin-top:16px}#last{margin:14px 0 0}#last:empty,#error:empty{display:none}
+dialog{max-width:min(430px,94vw)}dialog::backdrop{background:#08191f99}dialog .actions{margin-top:22px}
+progress{width:100%;margin-top:12px;accent-color:#00756e}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<header><strong><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11a9 9 0 1 0-2 7M21 4v7h-7M12 7v5l3 2"/></svg>Update Window</strong><span class="badge" id="mode">Connecting</span></header>
+<section id="live" hidden aria-live="polite">
+<h2 id="progressTitle"></h2><progress id="progress"></progress><p id="detail"></p>
+<button id="stop">Stop after current update</button>
+</section>
+<section>
+<h1>Run updates now</h1>
+<p>Run the full queue outside the usual schedule. Backup checks and exclusions still apply.</p>
+<label><input type="checkbox" id="skip"><span id="delay">Skip the waiting period for this run</span></label>
+<div class="actions"><button id="review">Test run</button><button class="primary" id="run" disabled>Run now</button></div>
+<p id="info">Test run checks the queue without installing updates or creating a backup.</p>
+<p id="error" role="alert"></p>
+</section>
+<section>
+<div class="row"><h2>Update queue</h2><span class="badge" id="count">…</span></div>
+<p id="note">Reading Home Assistant…</p>
+<ol id="items"></ol>
+</section>
+<p id="last" aria-live="polite"></p>
+</main>
+<dialog id="confirm">
+<h2>Start the full update run?</h2>
+<p id="summary"></p>
+<p id="warning">This installs real updates and may restart Home Assistant. Automations may be interrupted.</p>
+<div class="actions"><button id="cancel">Cancel</button><button id="install" class="primary">Start updates</button></div>
+</dialog>
+<script>
+'use strict';
+const el=id=>document.getElementById(id);
+let state=null, plan=null, checking=false, posting=false, polling=false, stopped=false;
+async function api(url,data){
+ const r=await fetch('./'+url,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'});
+ const value=await r.json();
+ if(!r.ok)throw Error(value.error||'Request failed. Reopen Update Window.');
+ return value;
+}
+function buttons(){
+ const blocked=!state||state.busy||state.pending||state.run||checking||posting;
+ el('run').disabled=!!blocked||!plan?.offer||state.preview;
+ el('review').disabled=el('skip').disabled=!!blocked;
+ el('stop').disabled=posting||stopped;
+}
+function render(items){
+ el('count').textContent=String(items.length);
+ el('items').replaceChildren();
+ for(const [entity,group,old,newV] of items){
+  const li=document.createElement('li'), detail=document.createElement('small');
+  li.textContent=entity;
+  detail.textContent=group.charAt(0).toUpperCase()+group.slice(1)+'  ·  '+old+' → '+newV;
+  li.append(detail);el('items').append(li);
+ }
+}
+async function review(explicit=false){
+ if(checking)return;
+ checking=true;plan=null;buttons();el('error').textContent='';
+ el('note').textContent='Checking updates and backup status…';render([]);
+ try{
+  const result=await api('review'+(el('skip').checked?'?skip=1':''));
+  if(state?.run||state?.pending)return;
+  plan=result;render(plan.targets);
+  const info=[plan.reason|| (plan.fresh?'Recent backup available.':'A new backup is required before installation.')];
+  if(plan.delayed)info.push(plan.delayed+' waiting for the delay.');
+  if(!plan.targets.length)info.push('No eligible updates to install.');
+  if(state.preview)info.push('Preview only is on. Turn it off in Configuration to install.');
+  el('note').textContent=(explicit?'Test complete. ':'')+info.join(' ');
+ }catch(e){el('note').textContent='Review unavailable.';el('error').textContent=e.message}
+ finally{checking=false;buttons()}
+}
+async function poll(){
+ if(polling)return;
+ polling=true;
+ try{
+  const before=state;
+  state=await api('status');
+  el('mode').textContent=state.preview?'Preview only':'Live';
+  el('delay').textContent='Skip the '+state.delay+'-hour delay for this run only';
+  el('skip').parentElement.hidden=!state.delay;
+  el('last').textContent=state.run?'':state.last||'';
+  const run=state.run;
+  el('live').hidden=!(run||state.busy||state.pending);
+  el('progress').hidden=el('stop').hidden=!run;
+  if(run||state.pending||state.busy){
+   plan=null;el('confirm').close();
+   el('progressTitle').textContent=run?run.confirmed+' of '+run.total+' confirmed':state.pending?'Waiting for confirmation':'Checking request…';
+   if(run){el('progress').max=run.total;el('progress').value=run.confirmed}
+   el('detail').textContent=state.uncertain?'Verify Core restart and acknowledge in Configuration.':stopped?'Stop requested. Any active installation can finish.':state.pending?'Waiting for '+state.pending:run?.status||'Checking the queue…';
+   render(run?.remaining||[]);el('note').textContent='Remaining updates in this run.';
+  }else if(!before||before.run||before.pending||before.busy||before.last!==state.last){
+   stopped=false;await review();
+  }
+ }catch(e){state=null;plan=null;el('mode').textContent='Reconnecting';el('note').textContent='Waiting for Home Assistant…'}
+ finally{polling=false;buttons()}
+}
+async function send(action){
+ if(posting||!state)return;
+ posting=true;buttons();el('error').textContent='';
+ try{
+  await api('command',{action,offer:plan?.offer,token:state.token});
+  plan=null;stopped=action==='stop';await poll();
+ }catch(e){plan=null;el('error').textContent=e.message}
+ finally{posting=false;buttons()}
+}
+el('skip').onchange=()=>review();
+el('review').onclick=()=>review(true);
+el('run').onclick=()=>{
+ if(!plan?.offer)return;
+ el('summary').textContent='Install '+plan.targets.length+' reviewed '+(plan.targets.length===1?'update':'updates')+', one at a time. The window lasts '+state.hours+(state.hours===1?' hour. ':' hours. ')+(el('skip').checked?'The delay will be skipped. ':'')+(plan.fresh?'':'A backup will be requested first.');
+ el('confirm').showModal();
+};
+el('cancel').onclick=()=>el('confirm').close();
+el('install').onclick=()=>{el('confirm').close();if(plan?.offer)send('run')};
+el('stop').onclick=()=>send('stop');
+buttons();poll();setInterval(poll,4000);
+</script>
+</body>
+</html>

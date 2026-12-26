@@ -1,8 +1,21 @@
 # Update Window
 
+## Run the full workflow manually
+
+Open **Settings → Apps → Update Window → Open Web UI**. The app must be running. Use **Start** first if needed.
+
+1. Select **Test run** to review pending updates and backup readiness. This reads the latest states available in Home Assistant. It calls no install, restart or backup actions.
+2. To include releases still inside the waiting period, check **Skip the 48-hour delay for this run only**. The number reflects your configured delay. Review the refreshed queue, including any opted-in firmware. Preview mode allows testing only.
+3. For real installs, turn off **Preview only** in Configuration if needed, save and restart the app. Review the queue and select **Run now → Start updates**. The review expires after five minutes. If the queue changes before starting, test again.
+4. Follow progress on the same page. You can close the page during the run. Use **Stop after current update** to discard the remaining manual queue. A backup or installation already sent to Home Assistant can continue.
+
+A manual run opens a one-time window starting immediately, for the configured window length (two hours by default). It checks the backup, requests one when needed, confirms each update, and applies the configured community restart policy even outside normal hours. This may interrupt Home Assistant. The panel can temporarily disconnect during a restart. OS goes last and may require a separate host reboot.
+
+The saved queue contains only reviewed entities and versions. Newly offered or changed releases cannot join it. Exclusions, firmware selection, skipped versions, backup checks and the same-day retry guard still apply. If the window ends, no more manual installs start. The normal schedule stays independent, including if you stop a manual run during scheduled hours.
+
 ## Automatic updates
 
-**Version 0.2.0 starts in live mode by default.** Enable **Preview only** before starting if you want to review the plan without calling any actions. Preview counts toward the 48-hour delay. Open **Log** to see detected update IDs, groups, versions and eligibility. Save changes under **Configuration** and restart this app to apply them.
+**Live mode is the default on fresh installs.** Enable **Preview only** before starting if you want to review the plan without calling any actions. Preview counts toward the 48-hour delay. Open **Log** to see detected update IDs, groups, versions and eligibility. Save changes under **Configuration** and restart this app to apply them.
 
 | Group | Default behavior |
 | --- | --- |

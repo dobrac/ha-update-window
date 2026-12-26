@@ -4,6 +4,10 @@ import logging
 import os
 import re
 import time
+import secrets
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from queue import Empty, Full, Queue
+from threading import Lock, Thread
 from datetime import datetime
 from http.client import HTTPConnection
 from pathlib import Path
@@ -112,7 +116,7 @@ def stable_tag(version):
     return bool(re.fullmatch(r"[vV]?[0-9]+(?:[.][0-9]+)*(?:[+][0-9A-Za-z.-]+)?", str(version)))
 
 
-def plan(snap, opts, journal):
+def plan(snap, opts, journal, *, skip_delay=False):
     now, states, system, community, backup = snap
     previous = journal.get("seen", {})
     seen, ready, report = {}, [], []
@@ -152,7 +156,7 @@ def plan(snap, opts, journal):
                 since = min(since, now.timestamp())
                 seen[entity] = {"target": target, "since": since}
                 due = since + opts["delay_hours"] * 3600
-                if now.timestamp() >= due:
+                if skip_delay or now.timestamp() >= due:
                     ready.append((since, entity, group, old, new))
                     status = "eligible"
                 else:
@@ -205,6 +209,48 @@ def notify(message):
         LOG.warning("Notification unavailable (%s)", exc)
 
 
+def manual_open(now, journal):
+    run = journal.get("manual")
+    return bool(run and run["start"] <= now.timestamp() < run["end"])
+
+
+def finish_run(journal, message):
+    run = journal.pop("manual", None)
+    if run:
+        journal["last_run"] = f"{message} {run['confirmed']} of {run['total']} confirmed."
+    else:
+        journal["last_run"] = message
+    LOG.info("%s", journal["last_run"])
+
+
+def targets(ready):
+    # Freeze entity, group and both versions. Never substitute a newer release.
+    return [list(row[1:]) for row in ready]
+
+
+def start_run(snap, opts, journal, command):
+    if journal.get("manual") or journal.get("pending") or opts["preview"] is not False:
+        LOG.warning("Manual request rejected while busy or in preview")
+        return False
+    if time.monotonic() >= command["expires"]:
+        finish_run(journal, "Review expired. Test the queue again.")
+        return False
+    ready, _, reason, fresh = plan(snap, opts, journal, skip_delay=command["skip"])
+    if reason or not ready or targets(ready) != command["targets"]:
+        finish_run(journal, "Run not started. " + (reason or "Updates changed. Review again."))
+        return False
+    if not fresh and journal.get("backup_day", "") >= snap[0].date().isoformat():
+        finish_run(journal, "Run not started. Check today's backup and try again.")
+        return False
+    start = snap[0].timestamp()
+    journal["manual"] = dict(start=start, end=start + opts["window_hours"] * 3600,
+                             skip=command["skip"], remaining=targets(ready),
+                             total=len(ready), confirmed=0)
+    save(journal)
+    LOG.info("Manual workflow started for %d updates, skip delay: %s", len(ready), command["skip"])
+    return True
+
+
 def reconcile(snap, opts, journal, blocked):
     pending = journal["pending"]
     entity = pending["entity"]
@@ -214,7 +260,7 @@ def reconcile(snap, opts, journal, blocked):
     if confirmed or opts["acknowledge"] > pending["ack"]:
         restart = (confirmed and pending["group"] == "community"
                    and opts["restart_after_community"] and entity not in opts["excluded_entities"]
-                   and in_window(snap[0], opts))
+                   and (manual_open(snap[0], journal) or in_window(snap[0], opts)))
         if restart and blocked:
             return
         if pending.get("restart_uncertain") and opts["acknowledge"] <= pending["ack"]:
@@ -229,6 +275,13 @@ def reconcile(snap, opts, journal, blocked):
                 LOG.error("Check Core restart after %s and acknowledge before resuming", entity)
                 raise
         del journal["pending"]
+        if run := journal.get("manual"):
+            if not confirmed:
+                finish_run(journal, "Run stopped after manual acknowledgement.")
+            else:
+                run["confirmed"] += 1
+                if not run["remaining"]:
+                    finish_run(journal, "Run complete.")
         save(journal)
         result = "reports the requested version" if confirmed else "was acknowledged manually"
         hint = ""
@@ -246,11 +299,26 @@ def reconcile(snap, opts, journal, blocked):
         save(journal)
 
 
-def tick(opts, journal, previous_report=None):
+def tick(opts, journal, previous_report=None, command=None):
+    if command == "stop":
+        if journal.get("manual"):
+            finish_run(journal, "Manual queue stopped. Any install in progress can finish.")
+            save(journal)
+        return []
     snap = snapshot()
     now = snap[0]
     day = now.date().isoformat()
-    ready, report, reason, fresh = plan(snap, opts, journal)
+    if command and not start_run(snap, opts, journal, command):
+        return []
+    if journal.get("manual") and (opts["preview"] or not manual_open(now, journal)):
+        finish_run(journal, "Manual window closed.")
+        save(journal)
+        return []
+    run = journal.get("manual")
+    ready, report, reason, fresh = plan(snap, opts, journal, skip_delay=bool(run and run["skip"]))
+    if run:
+        ready = [row for row in ready if list(row[1:]) in run["remaining"]]
+        report.append(f"Manual run: {run['confirmed']} of {run['total']} confirmed")
     blocked = bool(reason)
     if journal.get("pending"):
         if journal["pending"].get("restart_uncertain"):
@@ -261,7 +329,7 @@ def tick(opts, journal, previous_report=None):
         report.append("Backup needed before installing")
     if reason:
         report.append("Paused: " + reason)
-    if ready and not in_window(now, opts):
+    if ready and not run and not in_window(now, opts):
         report.append("Outside maintenance window")
     if report != previous_report:
         LOG.info("%s, maintenance starts at %02d:00 local for %d hour(s)\n%s",
@@ -271,7 +339,18 @@ def tick(opts, journal, previous_report=None):
     if journal.get("pending"):
         reconcile(snap, opts, journal, blocked)
         return report
-    if reason or not ready or not in_window(now, opts):
+    if run and not reason and not ready:
+        # Keep the approved queue through a short period of unavailability after a restart.
+        if any(snap[1].get(item[0], {}).get("state") in (None, "unknown", "unavailable")
+               for item in run["remaining"]):
+            run["status"] = "Waiting for update entities to return."
+            return report
+        finish_run(journal, "No approved versions remain eligible.")
+        save(journal)
+        return report
+    if run:
+        run["status"] = reason or ("Checking updates." if fresh else "Waiting for a successful backup.")
+    if reason or not ready or (not run and not in_window(now, opts)):
         return report
     if not fresh:
         if journal.get("backup_day", "") < day:
@@ -289,14 +368,18 @@ def tick(opts, journal, previous_report=None):
     # Read again before committing. Never carry a stale selection through a backup.
     candidate = ready[0]
     check = snapshot()
-    ready, _, reason, fresh = plan(check, opts, journal)
-    if (reason or not fresh or candidate not in ready or not in_window(check[0], opts)
+    ready, _, reason, fresh = plan(check, opts, journal, skip_delay=bool(run and run["skip"]))
+    allowed = manual_open(check[0], journal) if run else in_window(check[0], opts)
+    if (reason or not fresh or candidate not in ready or not allowed
             or check[0].date() != now.date()):
         return report
     _, entity, group, old, new = candidate
     journal["attempts"] = {key: item for key, item in journal.get("attempts", {}).items()
                            if item[0] == day}
     journal["attempts"][entity] = [day, new]
+    if run:
+        run["remaining"].remove(list(candidate[1:]))
+        run["status"] = f"Waiting for {entity} to report {new}."
     journal["pending"] = dict(entity=entity, group=group, new=new, start=check[0].timestamp(),
                               ack=opts["acknowledge"])
     save(journal)  # Write before the POST. A restart or timeout must never cause a replay.
@@ -312,26 +395,163 @@ def tick(opts, journal, previous_report=None):
     return report
 
 
+def load_journal():
+    path = DATA / "journal.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+class Panel:
+    """Readers see atomic journal snapshots. Only the scheduler performs actions."""
+
+    def __init__(self, opts):
+        self.opts = opts
+        self.commands = Queue(maxsize=1)
+        self.lock = Lock()
+        self.offers = {}
+        self.csrf = secrets.token_urlsafe(32)
+        self.processing = False
+
+    def status(self):
+        journal = load_journal()
+        pending = journal.get("pending", {})
+        run = journal.get("manual")
+        return dict(run=run, pending=pending.get("entity"), last=journal.get("last_run"),
+                    uncertain=bool(pending.get("restart_uncertain")),
+                    busy=self.processing or not self.commands.empty(), token=self.csrf,
+                    preview=self.opts["preview"], delay=self.opts["delay_hours"],
+                    hours=self.opts["window_hours"], restart=self.opts["restart_after_community"])
+
+    def review(self, skip):
+        snap = snapshot()
+        journal = load_journal()
+        ready, _, reason, fresh = plan(snap, self.opts, journal, skip_delay=skip)
+        if journal.get("manual") or journal.get("pending"):
+            reason = "An update or manual run is already active."
+        if not reason and not fresh and journal.get("backup_day", "") >= snap[0].date().isoformat():
+            reason = "Check today's backup before starting another run."
+        delayed = len(journal["seen"]) - len(ready)
+        offer = None
+        if ready and not reason and self.opts["preview"] is False:
+            with self.lock:
+                now = time.monotonic()
+                self.offers = {k: v for k, v in self.offers.items() if v[0] > now}
+                if len(self.offers) >= 32:
+                    self.offers.pop(next(iter(self.offers)))
+                offer = secrets.token_urlsafe(24)
+                self.offers[offer] = (now + 300, dict(skip=skip, targets=targets(ready)))
+        return dict(targets=targets(ready), reason=reason, fresh=fresh, delayed=delayed, offer=offer)
+
+    def submit(self, body):
+        with self.lock:
+            if not isinstance(body, dict) or body.get("token") != self.csrf:
+                return False
+            if body.get("action") == "stop":
+                if not load_journal().get("manual"):
+                    return False
+                command = "stop"
+            else:
+                key = body.get("offer")
+                if body.get("action") != "run" or not isinstance(key, str):
+                    return False
+                expires, command = self.offers.pop(key, (0, None))
+                if not command or expires <= time.monotonic() or self.processing:
+                    return False
+                command["expires"] = expires
+                state = self.status()
+                if state["preview"] or state["run"] or state["pending"]:
+                    return False
+            try:
+                self.commands.put_nowait(command)
+            except Full:
+                return False
+            self.offers.clear()
+            return True
+
+
+class Ingress(ThreadingHTTPServer):
+    def verify_request(self, request, client_address):
+        return client_address[0] == "172.30.32.2"
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 15
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, data, mime="application/json"):
+        payload = data if isinstance(data, bytes) else json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
+                         "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_GET(self):
+        if self.path.split("?")[0] == "/":
+            return self.reply(200, Path(__file__).with_name("panel.html").read_bytes(), "text/html; charset=utf-8")
+        if self.path == "/status":
+            return self.reply(200, self.server.panel.status())
+        if self.path in ("/review", "/review?skip=1"):
+            try:
+                result = self.server.panel.review(self.path.endswith("=1"))
+            except Exception as exc:
+                LOG.warning("Review failed: %s", exc)
+                return self.reply(503, {"error": "Could not read Home Assistant. Try again shortly."})
+            return self.reply(200, result)
+        self.reply(404, {})
+
+    def do_POST(self):
+        if self.path != "/command" or self.headers.get("Content-Type") != "application/json":
+            return self.reply(400, {})
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 1024:
+                raise ValueError
+            body = json.loads(self.rfile.read(size))
+        except (ValueError, RecursionError):
+            return self.reply(400, {})
+        if not self.server.panel.submit(body):
+            return self.reply(409, {"error": "Review expired or another run is active. Check again."})
+        self.reply(202, {"accepted": True})
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     opts = json.loads((DATA / "options.json").read_text())
     validate(opts)
-    path = DATA / "journal.json"
-    journal = json.loads(path.read_text()) if path.exists() else {}
-    previous = None
+    journal = load_journal()
+    panel = Panel(opts)
+    server = Ingress(("0.0.0.0", 8099), Handler)
+    server.panel = panel
+    Thread(target=server.serve_forever, daemon=True).start()
+    previous = command = None
     while True:
         before = json.dumps(journal)
         try:
-            previous = tick(opts, journal, previous)
+            previous = tick(opts, journal, previous, command)
         except Exception as exc:
             LOG.error("Check failed: %s (%s)", type(exc).__name__, exc)
+            if command and not journal.get("manual"):
+                finish_run(journal, "Run could not start. Check the app log.")
         if before != json.dumps(journal):
             save(journal)
+        panel.processing = False
         # Check promptly while a queue drains, including after a Core restart.
         active = journal.get("pending") or (
             previous and "Outside maintenance window" not in previous
             and any("[eligible]" in line for line in previous))
-        time.sleep(30 if active and not opts["preview"] else 300)
+        interval = 10 if journal.get("manual") else (30 if active and not opts["preview"] else 300)
+        try:
+            command = panel.commands.get(timeout=interval)
+            panel.processing = True
+        except Empty:
+            command = None
 
 
 if __name__ == "__main__":

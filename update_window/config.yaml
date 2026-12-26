@@ -1,5 +1,5 @@
 name: Update Window
-version: "0.2.0"
+version: "0.3.0"
 slug: update_window
 url: https://github.com/dobrac/ha-update-window
 description: Schedule selected system, community and firmware updates after a backup.
@@ -7,6 +7,10 @@ arch: [amd64, aarch64]
 startup: application
 boot: auto
 homeassistant_api: true
+ingress: true
+ingress_port: 8099
+panel_admin: true
+panel_icon: mdi:calendar-sync
 options:
   preview: false
   start_hour: 3

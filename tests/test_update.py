@@ -280,6 +280,130 @@ class TestWindow(unittest.TestCase):
         self.assertEqual(sum(call.args[0].endswith("/install") for call in self.req.call_args_list), 4)
 
 
+    def panel(self):
+        self.now = self.now.replace(hour=14)
+        self.opts.update(delay_hours=48, system_entities=["*"], community_entities=["*"])
+        return app.Panel(self.opts)
+
+    def approved(self, panel):
+        offer = panel.review(True)["offer"]
+        body = {"action": "run", "token": panel.csrf, "offer": offer}
+        self.assertTrue(panel.submit(body))
+        self.assertFalse(panel.submit(body))
+        return panel.commands.get_nowait()
+
+    def test_manual_whole_workflow_after_backup_and_reload(self):
+        panel = self.panel()
+        self.states[STAMP]["state"] = (self.now - timedelta(days=2)).isoformat()
+        self.assertEqual(panel.review(False)["delayed"], 4)
+        self.assertIsNone(panel.review(False)["offer"])
+        cmd = self.approved(panel)
+        self.req.assert_not_called()
+        app.tick(self.opts, self.journal, command=cmd)
+        self.assertEqual(self.req.call_args.args[0], "services/backup/create_automatic")
+        self.assertTrue(panel.status()["run"])
+        self.assertIsNone(panel.review(True)["offer"])
+        self.states[STAMP]["state"] = self.now.isoformat()
+        self.states["update.other"] = update()
+        self.system["update.other"] = "other_addon"
+        for entity in [HACS, CORE, APP, OS]:
+            self.journal = app.load_journal()
+            self.tick()
+            self.assertEqual(self.journal["pending"]["entity"], entity)
+            self.tick()
+            row = self.states[entity]
+            row["attributes"]["installed_version"] = row["attributes"]["latest_version"]
+            row["state"] = "off"
+            self.tick()
+        self.assertIn("4 of 4 confirmed", panel.status()["last"])
+        self.assertIsNone(panel.status()["run"])
+        self.assertEqual(self.opts["delay_hours"], 48)
+        self.tick()
+        calls = [c.args[0] for c in self.req.call_args_list]
+        self.assertEqual(calls.count("services/update/install"), 4)
+        self.assertEqual(calls.count("services/homeassistant/restart"), 1)
+        self.assertEqual(calls.count("services/backup/create_automatic"), 1)
+
+    def test_manual_preview_does_not_install(self):
+        panel = self.panel()
+        self.opts["preview"] = True
+        review = panel.review(True)
+        self.assertEqual(len(review["targets"]), 4)
+        self.assertIsNone(review["offer"])
+        with self.assertLogs(app.LOG, level="WARNING"):
+            app.tick(self.opts, self.journal, command={"skip": True, "targets": review["targets"]})
+        self.assertFalse(app.load_journal())
+        self.req.assert_not_called()
+
+    def test_manual_respects_all_filters(self):
+        panel = self.panel()
+        self.opts.update(excluded_entities=[OS], core_policy="disabled")
+        self.states[HACS] = update(new="2.0.0-rc.2")
+        self.assertEqual(panel.review(True)["targets"], [[APP, "system", "1", "2"]])
+        self.states[APP]["attributes"]["skipped_version"] = "2"
+        self.assertFalse(panel.review(True)["targets"])
+
+    def test_manual_changed_queue_fails_closed(self):
+        panel = self.panel()
+        cmd = self.approved(panel)
+        self.states[CORE]["attributes"]["latest_version"] = "2026.12.3"
+        app.tick(self.opts, self.journal, command=cmd)
+        self.assertNotIn("manual", self.journal)
+        self.assertIn("changed", self.journal["last_run"])
+        self.req.assert_not_called()
+
+    def test_manual_stop_after_current(self):
+        panel = self.panel()
+        app.tick(self.opts, self.journal, command=self.approved(panel))
+        self.assertTrue(panel.submit({"action": "stop", "token": panel.csrf}))
+        app.tick(self.opts, self.journal, command=panel.commands.get_nowait())
+        self.assertNotIn("manual", self.journal)
+        self.assertIn("pending", self.journal)
+        self.states[HACS]["attributes"]["installed_version"] = "2"
+        self.tick()
+        self.tick()
+        self.assertNotIn("pending", self.journal)
+        self.assertEqual(sum(c.args[0].endswith("/install") for c in self.req.call_args_list), 1)
+
+    def test_manual_expiry(self):
+        panel = self.panel()
+        app.tick(self.opts, self.journal, command=self.approved(panel))
+        self.now += timedelta(hours=2)
+        self.tick()
+        self.assertNotIn("manual", self.journal)
+        self.assertIn("pending", self.journal)
+
+    def test_manual_keeps_delay_when_not_overridden(self):
+        panel = self.panel()
+        self.tick()
+        app.save(self.journal)
+        self.now += timedelta(hours=48)
+        self.states[STAMP]["state"] = self.now.isoformat()
+        review = panel.review(False)
+        self.assertTrue(panel.submit(dict(action="run", offer=review["offer"], token=panel.csrf)))
+        app.tick(self.opts, self.journal, command=panel.commands.get_nowait())
+        self.assertFalse(self.journal["manual"]["skip"])
+        self.assertEqual(self.journal["pending"]["entity"], HACS)
+
+    def test_manual_rejects_busy_and_bad_requests(self):
+        panel = self.panel()
+        offer = panel.review(True)["offer"]
+        self.assertFalse(panel.submit(dict(action="run", offer=offer, token="wrong")))
+        with patch.object(app.time, "monotonic", return_value=app.time.monotonic() + 301):
+            self.assertFalse(panel.submit(dict(action="run", offer=offer, token=panel.csrf)))
+        self.states[MANAGER]["state"] = "create_backup"
+        self.assertIsNone(panel.review(True)["offer"])
+        self.states[MANAGER]["state"] = "idle"
+        self.states[FW]["attributes"]["in_progress"] = True
+        self.assertIsNone(panel.review(True)["offer"])
+        self.assertTrue(panel.commands.empty())
+        self.req.assert_not_called()
+
+    def test_ingress_only(self):
+        self.assertTrue(app.Ingress.verify_request(None, None, ("172.30.32.2", 123)))
+        self.assertFalse(app.Ingress.verify_request(None, None, ("172.30.32.5", 123)))
+
+
 class TestProxy(unittest.TestCase):
     def test_snapshot_proxy(self):
         rows = [{"entity_id": "update.x", "state": "on"}, {"entity_id": "person.x"}]
