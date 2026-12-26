@@ -1,5 +1,5 @@
 name: Update Window
-version: "0.3.1"
+version: "0.3.2"
 slug: update_window
 url: https://github.com/dobrac/ha-update-window
 description: Schedule selected system, community and firmware updates after a backup.
@@ -20,6 +20,7 @@ options:
   core_policy: stable
   system_entities: ["*"]
   community_entities: ["*"]
+  auto_accept_marketplace_warning: true
   excluded_entities: []
   firmware_entities: []
   restart_after_community: true
@@ -36,6 +37,7 @@ schema:
   core_policy: list(disabled|patch|stable)
   system_entities: [str]
   community_entities: [str]
+  auto_accept_marketplace_warning: bool
   excluded_entities: [str]
   firmware_entities: [str]
   restart_after_community: bool

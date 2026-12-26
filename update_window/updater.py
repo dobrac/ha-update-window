@@ -173,6 +173,23 @@ def stable_tag(version):
     return bool(re.fullmatch(r"[vV]?[0-9]+(?:[.][0-9]+)*(?:[+][0-9A-Za-z.-]+)?", str(version)))
 
 
+def auto_accept(opts):
+    # Older saved configurations may omit the new default.
+    return opts.get("auto_accept_marketplace_warning", True) is True
+
+
+def marketplace_hold(row, opts, journal, now):
+    accepted = row.get("marketplace_accepted", True)
+    if accepted is None:
+        return "Marketplace check unavailable"
+    if accepted is False:
+        if not auto_accept(opts):
+            return "Marketplace warning required. Open Update Window Web UI"
+        if now.timestamp() < journal.get("marketplace_retry_after", 0):
+            return "Marketplace approval could not be verified. Retrying later"
+    return ""
+
+
 def plan(snap, opts, journal, *, skip_delay=False):
     now, states, system, community, backup = snap
     previous = journal.get("seen", {})
@@ -213,10 +230,8 @@ def plan(snap, opts, journal, *, skip_delay=False):
                 since = min(since, now.timestamp())
                 seen[entity] = {"target": target, "since": since}
                 due = since + opts["delay_hours"] * 3600
-                if row.get("marketplace_accepted", True) is False:
-                    status = "Marketplace warning required. Open Update Window Web UI"
-                elif row.get("marketplace_accepted", True) is None:
-                    status = "Marketplace check unavailable"
+                if hold := marketplace_hold(row, opts, journal, now):
+                    status = hold
                 elif skip_delay or now.timestamp() >= due:
                     ready.append((since, entity, group, old, new))
                     status = "eligible"
@@ -366,7 +381,7 @@ def recoverable(pending):
             and (not pending.get("preflight") or "Marketplace warning not accepted" in pending.get("issue", "")))
 
 
-def clear_rejection(snap, journal, command):
+def clear_rejection(snap, journal, command, opts):
     """Release only a user-verified refusal, including a 0.3.0 journal entry."""
     pending = journal.get("pending", {})
     entity = pending.get("entity")
@@ -374,7 +389,8 @@ def clear_rejection(snap, journal, command):
     attrs = row.get("attributes", {})
     if (not recoverable(pending)
             or pending.get("start") != command["start"] or entity != command["entity"]
-            or row.get("marketplace_accepted") is not True or row.get("state") != "on"
+            or row.get("marketplace_accepted") is None or row.get("state") != "on"
+            or (row["marketplace_accepted"] is not True and not auto_accept(opts))
             or busy(attrs) or not attrs.get("installed_version")
             or attrs["installed_version"] == pending["new"]):
         LOG.warning("Could not clear rejection. Verify Marketplace, progress and version.")
@@ -397,7 +413,7 @@ def tick(opts, journal, previous_report=None, command=None):
     snap = snapshot()
     if command and command.get("action") == "clear_rejection":
         if not opts["preview"]:
-            clear_rejection(snap, journal, command)
+            clear_rejection(snap, journal, command, opts)
         return []
     now = snap[0]
     day = now.date().isoformat()
@@ -460,13 +476,40 @@ def tick(opts, journal, previous_report=None, command=None):
 
     # Read again before committing. Never carry a stale selection through a backup.
     candidate = ready[0]
-    check = snapshot()
-    ready, _, reason, fresh = plan(check, opts, journal, skip_delay=bool(run and run["skip"]))
-    allowed = manual_open(check[0], journal) if run else in_window(check[0], opts)
-    if (reason or not fresh or candidate not in ready or not allowed
-            or check[0].date() != now.date()):
-        return report
     _, entity, group, old, new = candidate
+
+    def preflight():
+        check = snapshot()
+        offers, _, block, recent = plan(check, opts, journal, skip_delay=bool(run and run["skip"]))
+        allowed = manual_open(check[0], journal) if run else in_window(check[0], opts)
+        if block or not recent or candidate not in offers or not allowed or check[0].date() != now.date():
+            return None
+        return check
+
+    check = preflight()
+    if not check:
+        return report
+    # Authorization changes account state. Do this only for an actual install,
+    # after selection, time, backup and concurrency checks have passed.
+    if check[1][entity].get("marketplace_accepted") is False:
+        if group != "community" or not auto_accept(opts):
+            return report
+        LOG.info("Requesting automatic Marketplace approval before %s", entity)
+        try:
+            verified = marketplace(accept=True) is True
+        except Exception as exc:
+            LOG.warning("Marketplace approval failed (%s)", type(exc).__name__)
+            verified = False
+        if not verified:
+            journal["marketplace_retry_after"] = check[0].timestamp() + 900
+            save(journal)
+            notify("Marketplace approval could not be verified. Marketplace updates held for 15 minutes. "
+                   "Review the account in Update Window.")
+            return report
+        journal.pop("marketplace_retry_after", None)
+        check = preflight()
+        if not check or check[1][entity].get("marketplace_accepted") is not True:
+            return report
     journal["attempts"] = {key: item for key, item in journal.get("attempts", {}).items()
                            if item[0] == day}
     journal["attempts"][entity] = [day, new]
@@ -518,7 +561,8 @@ class Panel:
                     pending_start=pending.get("start"), recoverable=recoverable(pending),
                     target=pending.get("new"),
                     busy=self.processing or not self.commands.empty(), token=self.csrf,
-                    preview=self.opts["preview"], delay=self.opts["delay_hours"],
+                    preview=self.opts["preview"], auto_accept=auto_accept(self.opts),
+                    delay=self.opts["delay_hours"],
                     hours=self.opts["window_hours"], restart=self.opts["restart_after_community"])
 
     def review(self, skip):
@@ -529,8 +573,10 @@ class Panel:
             reason = "An update or manual run is already active."
         if not reason and not fresh and journal.get("backup_day", "") >= snap[0].date().isoformat():
             reason = "Check today's backup before starting another run."
-        held = sum(snap[1][entity].get("marketplace_accepted", True) is not True
+        held = sum(bool(marketplace_hold(snap[1][entity], self.opts, journal, snap[0]))
                    for entity in journal["seen"])
+        needs_approval = any(snap[1][item[1]].get("marketplace_accepted") is False
+                             for item in ready)
         delayed = len(journal["seen"]) - len(ready) - held
         offer = None
         if ready and not reason and self.opts["preview"] is False:
@@ -541,7 +587,8 @@ class Panel:
                     self.offers.pop(next(iter(self.offers)))
                 offer = secrets.token_urlsafe(24)
                 self.offers[offer] = (now + 300, dict(skip=skip, targets=targets(ready)))
-        return dict(targets=targets(ready), reason=reason, fresh=fresh, delayed=delayed, held=held, offer=offer)
+        return dict(targets=targets(ready), reason=reason, fresh=fresh, delayed=delayed,
+                    held=held, needs_approval=needs_approval, offer=offer)
 
     def submit(self, body):
         with self.lock:
@@ -633,7 +680,8 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):
             return self.reply(400, {})
         if isinstance(body, dict) and body.get("action") == "accept_marketplace":
-            if body.get("token") != self.server.panel.csrf or body.get("confirmed") is not True:
+            if (self.server.panel.opts["preview"] or body.get("token") != self.server.panel.csrf
+                    or body.get("confirmed") is not True):
                 return self.reply(403, {"error": "Explicit Marketplace confirmation required."})
             try:
                 accepted = marketplace(accept=True)

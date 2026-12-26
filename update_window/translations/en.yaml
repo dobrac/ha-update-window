@@ -22,6 +22,9 @@ configuration:
   community_entities:
     name: Selected HACS and Marketplace updates
     description: Use * for all stable numeric releases, list exact IDs, or clear the list to disable.
+  auto_accept_marketplace_warning:
+    name: Automatically accept Marketplace warnings
+    description: Accept missing or revised warnings for the app account before live Marketplace installs. Other apps may share this account. Turn off to require manual approval.
   excluded_entities:
     name: Never update these entities
     description: Exact update IDs excluded across every group, including Core.

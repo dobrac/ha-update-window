@@ -4,7 +4,7 @@ Schedule Home Assistant Core, Supervisor, apps, OS and HACS or Marketplace updat
 
 [![Add this repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fdobrac%2Fha-update-window)
 
-**Experimental community app.** **Automatic installs are enabled by default.** Offline tests simulate Home Assistant. Review your backup settings and device requirements before allowing unattended updates. A Home Assistant backup cannot restore device firmware.
+**Experimental community app.** **Automatic installs and Marketplace warning acceptance are enabled by default.** Offline tests simulate Home Assistant. Review your backup settings and device requirements before allowing unattended updates. A Home Assistant backup cannot restore device firmware.
 
 ## Install on Home Assistant OS
 
@@ -21,7 +21,7 @@ This package requires the Home Assistant Core API, which grants the app administ
 
 ## Marketplace
 
-Open the app’s Web UI to review Marketplace approval for the account used by Supervisor. Until verified, Marketplace updates are held back. [Approval and recovery instructions](update_window/DOCS.md#marketplace-approval).
+Before a live Marketplace install, the app automatically accepts missing or revised warnings for its account, which may be shared with other apps. Turn off `auto_accept_marketplace_warning` to require manual approval. Preview and Test run leave approval unchanged. [Approval and recovery instructions](update_window/DOCS.md#marketplace-approval).
 
 ## Run now
 

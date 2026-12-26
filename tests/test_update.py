@@ -404,7 +404,97 @@ class TestWindow(unittest.TestCase):
         self.assertFalse(app.Ingress.verify_request(None, None, ("172.30.32.5", 123)))
 
 
+    def market_offer(self):
+        self.opts.update(core_policy="disabled", community_entities=[HACS])
+        self.states[HACS]["marketplace_accepted"] = False
+
+    def test_auto_approval_default_and_upgrade(self):
+        self.market_offer()
+        self.assertIs(self.opts["auto_accept_marketplace_warning"], True)
+        self.assertTrue(app.auto_accept({}))
+        with patch.object(app, "marketplace") as approval:
+            def accept(*, accept):
+                self.assertTrue(accept)
+                self.req.assert_not_called()
+                self.states[HACS]["marketplace_accepted"] = True
+                return True
+            approval.side_effect = accept
+            self.tick()
+            approval.assert_called_once_with(accept=True)
+        self.req.assert_called_once_with("services/update/install", {"entity_id": HACS}, timeout=7200)
+
+    @patch.object(app, "marketplace")
+    def test_preview_and_test_runs_never_accept(self, approval):
+        self.market_offer()
+        panel = app.Panel(self.opts)
+        review = panel.review(True)
+        self.assertTrue(review["needs_approval"])
+        self.assertEqual((review["held"], review["delayed"]), (0, 0))
+        self.opts["preview"] = True
+        self.tick()
+        self.assertIsNone(panel.review(True)["offer"])
+        approval.assert_not_called()
+        self.req.assert_not_called()
+
+    @patch.object(app, "marketplace")
+    def test_no_accept_for_ineligible_installs(self, approval):
+        self.market_offer()
+        for change in (dict(delay_hours=48), dict(start_hour=8), dict(excluded_entities=[HACS]),
+                       dict(auto_accept_marketplace_warning=False), dict(community_entities=[])):
+            app.tick(dict(self.opts, **change), {})
+        self.states[MANAGER]["state"] = "create_backup"
+        self.tick()
+        self.states[MANAGER]["state"] = "idle"
+        self.states[FW]["attributes"]["in_progress"] = True
+        self.tick()
+        self.states[FW]["attributes"]["in_progress"] = False
+        self.states[HACS]["marketplace_accepted"] = None
+        self.tick()
+        self.req.assert_not_called()
+        self.states[HACS]["marketplace_accepted"] = False
+        self.states[STAMP]["state"] = "unknown"
+        self.tick()
+        self.assertEqual(self.req.call_args.args[0], "services/backup/create_automatic")
+        approval.assert_not_called()
+
+    @patch.object(app, "marketplace", return_value=True)
+    def test_rereads_marketplace_and_versions_after_accepting(self, approval):
+        self.market_offer()
+        self.tick()  # The entity still reports approval missing.
+        self.req.assert_not_called()
+        def changed(**kwargs):
+            self.states[HACS]["marketplace_accepted"] = True
+            self.states[HACS]["attributes"]["latest_version"] = "3"
+            return True
+        approval.side_effect = changed
+        self.tick()
+        self.req.assert_not_called()
+        self.assertNotIn("attempts", self.journal)
+
+    @patch.object(app, "marketplace", side_effect=TimeoutError)
+    def test_approval_failure_holds_only_marketplace(self, approval):
+        self.market_offer()
+        self.opts["system_entities"] = [APP]
+        with self.assertLogs(app.LOG, level="WARNING"):
+            self.tick()
+        self.assertNotIn("pending", self.journal)
+        self.assertNotIn("attempts", self.journal)
+        self.tick()
+        approval.assert_called_once_with(accept=True)
+        self.assertEqual(self.journal["pending"]["entity"], APP)
+
+    def test_legacy_recovery_with_auto_approval(self):
+        panel, command = self.legacy_rejection()
+        self.states[HACS]["marketplace_accepted"] = False
+        self.assertTrue(panel.submit(command))
+        with patch.object(app, "marketplace") as approval:
+            app.tick(self.opts, self.journal, command=panel.commands.get_nowait())
+            self.assertIsNone(panel.status()["pending"])
+            self.assertTrue(panel.review(True)["needs_approval"])
+            approval.assert_not_called()
+
     def test_marketplace_approval_holds_only_marketplace(self):
+        self.opts["auto_accept_marketplace_warning"] = False
         panel = self.panel()
         for accepted in (False, None):
             self.states[HACS]["marketplace_accepted"] = accepted
@@ -442,6 +532,7 @@ class TestWindow(unittest.TestCase):
         self.assertFalse(panel.submit(command))
 
     def test_never_clear_unverified_or_uncertain_installs(self):
+        self.opts["auto_accept_marketplace_warning"] = False
         panel, command = self.legacy_rejection()
         with self.assertLogs(app.LOG, level="WARNING"):
             for row in (update(), dict(update(), marketplace_accepted=False),

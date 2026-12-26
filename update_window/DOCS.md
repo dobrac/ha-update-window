@@ -2,15 +2,17 @@
 
 ## Marketplace approval
 
-Home Assistant records the Marketplace warning per account. Update Window connects through Supervisor, which can use a different account from your browser. The approval can also apply to other apps using that same account. Read the community software warning in **Settings → Marketplace** before deciding.
+**Automatic approval is enabled by default**, including upgrades without an existing preference. The app accepts missing or revised Marketplace warnings for its Supervisor connection immediately before an eligible live install. This approval can apply to other apps that use the same account. Read the notice under **Settings → Marketplace**. Community projects run inside Home Assistant and may have access to your data.
 
-Open **Update Window → Open Web UI**. If the approval panel appears and you agree, check the box and select **Accept for Update Window**. The app asks Core to record the approval for its connection and verifies the result. It never accepts automatically. Until approval can be verified, Marketplace offers stay out of the queue. Separate HACS, system and firmware selections keep their own rules.
+Preview and Test run never record an acceptance. A live run first verifies the backup, schedule, exclusions and update version. If acceptance is needed, the app requests it through Core, reads the result and repeats the install checks. If approval cannot be verified, the Marketplace install is held back. Other update groups remain eligible.
+
+To require manual approval, turn off **Automatically accept Marketplace warnings** in Configuration or set `auto_accept_marketplace_warning: false`, then save and restart Update Window. This does not revoke a previous approval. When a warning is outstanding and preview is off, open the Web UI, read the warning and select **Accept for Update Window** if you agree.
 
 ### Recover from a previously rejected request
 
 If an older version paused after a Marketplace rejection, check **Settings → System → Logs → Home Assistant Core** for the relevant update.install entry. Only use these steps when Core explicitly says the Marketplace warning blocked the request.
 
-1. Complete Marketplace approval in the app if you agree. Check that the old version is still installed and no installation is underway.
+1. Check that the old version is still installed and no installation is underway. If you disabled automatic approval, review and accept the warning in the app first.
 2. With preview off, confirm those checks and select **Clear rejected request**. This ends the old manual run and releases the same-day hold only for the rejected version. It does not initiate a new install.
 3. Review the refreshed queue. To retry immediately, select **Skip the 48-hour delay for this run only** if needed, then **Run now → Start updates**. Normal scheduled updates remain enabled.
 
@@ -58,6 +60,7 @@ core_entity: update.home_assistant_core_update
 core_policy: stable
 system_entities: ["*"]
 community_entities: ["*"]
+auto_accept_marketplace_warning: true
 excluded_entities: []
 firmware_entities: []
 restart_after_community: true

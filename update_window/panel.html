@@ -92,7 +92,7 @@ function buttons(){
  el('review').disabled=el('skip').disabled=!!blocked;
  el('stop').disabled=posting||stopped;
  el('approve').disabled=posting||!state||!el('consent').checked;
- const canClear=accepted===true&&state?.recoverable&&!state.preview&&!state.uncertain;
+ const canClear=(accepted===true||(accepted===false&&state?.auto_accept))&&state?.recoverable&&!state.preview&&!state.uncertain;
  if(state?.pending_start!==recoveryId){el('verified').checked=false;recoveryId=state?.pending_start}
  el('recovery').hidden=!canClear;
  el('clear').disabled=!canClear||posting||state.busy||!el('verified').checked;
@@ -117,6 +117,7 @@ async function review(explicit=false){
   if(state?.run||state?.pending)return;
   plan=result;render(plan.targets);
   const info=[plan.reason|| (plan.fresh?'Recent backup available.':'A new backup is required before installation.')];
+  if(plan.needs_approval)info.push('A live install will accept the Marketplace warning for the app account.');
   if(plan.held)info.push(plan.held+' waiting for Marketplace approval or verification.');
   if(plan.delayed)info.push(plan.delayed+' waiting for the delay.');
   if(!plan.targets.length)info.push('No eligible updates to install.');
@@ -156,7 +157,10 @@ async function poll(){
 async function checkMarketplace(){
  try{
   accepted=(await api('marketplace')).accepted;
-  el('market').hidden=accepted!==false;
+  el('market').hidden=accepted!==false||state?.auto_accept||state?.preview;
+  if(accepted===false&&state?.auto_accept){
+   el('marketNote').textContent='Automatic Marketplace approval is on. A live Marketplace install can accept a new warning for this account, which may be shared by other apps.';
+  }
  }catch(e){el('marketNote').textContent=e.message}
  finally{buttons()}
 }
@@ -191,6 +195,7 @@ el('review').onclick=()=>review(true);
 el('run').onclick=()=>{
  if(!plan?.offer)return;
  el('summary').textContent='Install '+plan.targets.length+' reviewed '+(plan.targets.length===1?'update':'updates')+', one at a time. The window lasts '+state.hours+(state.hours===1?' hour. ':' hours. ')+(el('skip').checked?'The delay will be skipped. ':'')+(plan.fresh?'':'A backup will be requested first.');
+ if(plan.needs_approval)el('summary').textContent+=' This run can accept the Marketplace warning for the app account.';
  el('confirm').showModal();
 };
 el('cancel').onclick=()=>el('confirm').close();

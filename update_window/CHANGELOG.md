@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2
+
+- Enable automatic acceptance of missing or revised Marketplace warnings by default for live installs. This applies to the app account, which other apps may share. Disable it in Configuration to require manual approval.
+- Verify approval and repeat the install checks before continuing. Preview and Test run remain read-only.
+- Allow a user-verified Marketplace rejection to be cleared before automatic approval. Review and start a fresh run to retry.
+
 ## 0.3.1
 
 - Check Marketplace approval for the account used by the app. Hold unapproved Marketplace updates while leaving unrelated eligible updates available.
