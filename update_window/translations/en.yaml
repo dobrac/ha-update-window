@@ -4,7 +4,10 @@ configuration:
     description: Log the plan without installing, backing up, restarting or notifying.
   start_hour:
     name: Maintenance hour
-    description: Local Home Assistant hour, 0 to 23. At most one install starts each day.
+    description: Local Home Assistant start hour, 0 to 23.
+  window_hours:
+    name: Maintenance window length (hours)
+    description: Start new installs one at a time during this window. A running install can finish later.
   delay_hours:
     name: Wait after first seeing a version (hours)
   core_entity:
@@ -15,16 +18,19 @@ configuration:
     description: Patch stays in the installed year and month. Stable also allows new months.
   system_entities:
     name: Selected apps, OS and Supervisor
-    description: Add individual update.* IDs. OS updates may require a host reboot.
+    description: Use * for all, list exact update IDs, or clear the list to disable. OS updates may require a reboot.
   community_entities:
     name: Selected HACS and Marketplace updates
-    description: Add individual update.* IDs. Check the release channel for each repository.
+    description: Use * for all stable numeric releases, list exact IDs, or clear the list to disable.
+  excluded_entities:
+    name: Never update these entities
+    description: Exact update IDs excluded across every group, including Core.
   firmware_entities:
     name: Selected firmware updates
     description: Use only update.* IDs of devices safe to update unattended. A backup cannot restore firmware.
   restart_after_community:
-    name: Restart Core after a successful community install request
-    description: Applies to every selected community item, including cards. Only within the maintenance hour.
+    name: Restart Core after a confirmed community update
+    description: Applies to every selected community item, including cards. Only within the maintenance window.
   backup_age_hours:
     name: Maximum age of a successful automatic backup (hours)
     description: An older backup triggers a new request using your automatic backup settings.

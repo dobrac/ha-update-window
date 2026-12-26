@@ -1,19 +1,21 @@
 # Update Window for Home Assistant OS
 
-Schedule Home Assistant Core patches, apps, OS, HACS or Marketplace repositories and device firmware. Select specific update entities and check the plan in the log before enabling installs.
+Schedule Home Assistant Core, Supervisor, apps, OS and HACS or Marketplace updates. Device firmware is opt-in.
 
 [![Add this repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fdobrac%2Fha-update-window)
 
-**Experimental community app.** Preview is on by default. Offline tests simulate Home Assistant. Review your backup settings and device requirements before allowing unattended updates. A Home Assistant backup cannot restore device firmware.
+**Experimental community app.** **Automatic installs are enabled by default in v0.2.0.** Offline tests simulate Home Assistant. Review your backup settings and device requirements before allowing unattended updates. A Home Assistant backup cannot restore device firmware.
 
 ## Install on Home Assistant OS
 
 1. Tap **Add this repository to Home Assistant** above and confirm **Add**. Alternatively, open **Settings → Apps → Install app → ⋮ → Repositories** and add `https://github.com/dobrac/ha-update-window`.
 2. Find **Update Window** in the app store. If needed, choose **⋮ → Check for updates** and refresh the page.
-3. Choose **Install**, then **Start**. Home Assistant builds the app from this repository on your 64-bit ARM or x86 device. The initial install pulls the Python base image.
-4. Open **Log** to see your update entities. Follow the [configuration and recovery guide](update_window/DOCS.md) to select them and verify your backups. Keep preview enabled until you are ready.
+3. Choose **Install**. To review the plan first, enable **Preview only** in Configuration before selecting **Start**. Home Assistant builds the app from this repository on your 64-bit ARM or x86 device. The initial install pulls the Python base image.
+4. Open **Log** to see your update entities. Follow the [configuration and recovery guide](update_window/DOCS.md) to select them and verify your backups.
 
-The default policy waits 48 hours after first seeing an eligible update and starts at most one install per day between 03:00 and 03:59 local time. Only Core patches are selected initially. Future versions appear in Home Assistant through this repository.
+The default policy waits **48 hours** after first seeing each offer, then starts updates one at a time from **03:00 to 05:00** local time. Each install waits for confirmation of the previous one. There is no nightly count limit. A backup no older than 24 hours is required.
+
+**Upgrading from 0.1.0?** Check saved options after upgrading. To use the new policy, apply the [default configuration](update_window/DOCS.md#default-configuration), preserving any custom sensor IDs, exclusions, firmware selections and recovery counter.
 
 This package requires the Home Assistant Core API, which grants the app administrator-level access through the Supervisor proxy. It uses no external service at runtime and opens no network ports. The updater does not request the Docker socket, host mounts or a Supervisor manager role.
 

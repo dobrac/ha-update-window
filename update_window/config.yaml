@@ -1,5 +1,5 @@
 name: Update Window
-version: "0.1.0"
+version: "0.2.0"
 slug: update_window
 url: https://github.com/dobrac/ha-update-window
 description: Schedule selected system, community and firmware updates after a backup.
@@ -8,15 +8,17 @@ startup: application
 boot: auto
 homeassistant_api: true
 options:
-  preview: true
+  preview: false
   start_hour: 3
+  window_hours: 2
   delay_hours: 48
   core_entity: update.home_assistant_core_update
-  core_policy: patch
-  system_entities: []
-  community_entities: []
+  core_policy: stable
+  system_entities: ["*"]
+  community_entities: ["*"]
+  excluded_entities: []
   firmware_entities: []
-  restart_after_community: false
+  restart_after_community: true
   backup_age_hours: 24
   backup_sensor: sensor.backup_last_successful_automatic_backup
   manager_sensor: sensor.backup_backup_manager_state
@@ -24,11 +26,13 @@ options:
 schema:
   preview: bool
   start_hour: int(0,23)
+  window_hours: int(1,24)
   delay_hours: int(0,720)
   core_entity: str
   core_policy: list(disabled|patch|stable)
   system_entities: [str]
   community_entities: [str]
+  excluded_entities: [str]
   firmware_entities: [str]
   restart_after_community: bool
   backup_age_hours: int(1,72)

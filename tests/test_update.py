@@ -26,12 +26,12 @@ def update(old="1", new="2", **extra):
 class TestWindow(unittest.TestCase):
     def setUp(self):
         self.opts = yaml.safe_load(Path("update_window/config.yaml").read_text())["options"]
-        self.opts.update(delay_hours=0, preview=False)
+        self.opts.update(delay_hours=0, preview=False, system_entities=[], community_entities=[])
         self.now = datetime.fromisoformat("2026-12-26T03:01:00+01:00")
         self.states = {CORE: update("2026.12.1", "2026.12.2"), HACS: update(),
                        FW: update(device_class="firmware"), OS: update(), APP: update(),
                        STAMP: {"state": self.now.isoformat()}, MANAGER: {"state": "idle"}}
-        self.system = {CORE, APP, OS}
+        self.system = {CORE: "core", APP: "core_mosquitto", OS: "OS"}
         self.community = {HACS}
         self.backup = {STAMP, MANAGER}
         self.journal = {}
@@ -46,9 +46,9 @@ class TestWindow(unittest.TestCase):
     def tick(self):
         return app.tick(self.opts, self.journal)
 
-    def test_preview_default(self):
+    def test_preview(self):
         self.opts = yaml.safe_load(Path("update_window/config.yaml").read_text())["options"]
-        self.assertTrue(self.opts["preview"])
+        self.opts["preview"] = True
         self.opts["delay_hours"] = 0
         self.assertIn("eligible", str(self.tick()))
         self.req.assert_not_called()
@@ -65,14 +65,17 @@ class TestWindow(unittest.TestCase):
         self.req.assert_called_once_with("services/update/install", {"entity_id": CORE,
                                           "version": "2026.12.2"}, timeout=7200)
 
-    def test_one_per_date(self):
+    def test_next_install_requires_confirmation(self):
         self.opts["system_entities"] = [APP]
         self.tick()
+        self.tick()
+        self.assertEqual(self.req.call_count, 1)
         self.states[CORE]["attributes"]["installed_version"] = "2026.12.2"
         self.tick()
         self.assertNotIn("pending", self.journal)
         self.tick()
-        self.assertEqual(sum(c.args[0].endswith("install") for c in self.req.call_args_list), 1)
+        self.assertEqual(sum(c.args[0].endswith("install") for c in self.req.call_args_list), 2)
+        self.assertEqual(self.journal["pending"]["entity"], APP)
 
     def test_selection(self):
         self.opts["core_policy"] = "disabled"
@@ -84,7 +87,7 @@ class TestWindow(unittest.TestCase):
                 self.assertEqual([x[1] for x in ready], [entity] if choice == group else [])
 
     def test_no_wildcards_or_duplicates(self):
-        for bad in [["update.*"], [CORE], ["all"], [FW, FW], ["light.lamp"]]:
+        for bad in [["*"], ["update.*"], [CORE], ["all"], [FW, FW], ["light.lamp"]]:
             with self.assertRaises(ValueError):
                 app.validate(dict(self.opts, firmware_entities=bad))
 
@@ -106,7 +109,7 @@ class TestWindow(unittest.TestCase):
         self.req.assert_not_called()
 
     def test_outside_window(self):
-        self.now += timedelta(hours=1)
+        self.now += timedelta(hours=2)
         self.tick()
         self.req.assert_not_called()
 
@@ -167,15 +170,114 @@ class TestWindow(unittest.TestCase):
         self.tick()
         self.assertNotIn("pending", self.journal)
 
-    def test_community_restart_opt_in(self):
+    def test_community_restart_on_confirmation(self):
         self.opts.update(community_entities=[HACS], core_policy="disabled", restart_after_community=True)
-        def installed(path, payload, timeout):
+        def installed(path, payload, timeout=30):
             if path.endswith("/install"):
                 self.states[HACS]["attributes"]["installed_version"] = "2"
         self.req.side_effect = installed
         self.tick()
+        self.tick()
         self.assertEqual([c.args[0] for c in self.req.call_args_list],
-                         ["services/update/install", "services/homeassistant/restart"])
+                         ["services/update/install", "services/homeassistant/restart",
+                          "services/persistent_notification/create"])
+
+
+    def test_live_defaults(self):
+        opts = yaml.safe_load(Path("update_window/config.yaml").read_text())["options"]
+        self.assertFalse(opts["preview"])
+        self.assertTrue(opts["restart_after_community"])
+        self.assertEqual(opts["core_policy"], "stable")
+        self.assertEqual((opts["start_hour"], opts["window_hours"], opts["delay_hours"],
+                          opts["backup_age_hours"]), (3, 2, 48, 24))
+        self.system["update.supervisor"] = "supervisor"
+        self.system["update.renamed"] = "abc123_update_window"
+        self.states["update.supervisor"] = update()
+        self.states["update.renamed"] = update()
+        self.states[CORE] = update("2026.12.1", "2027.1.0")
+        self.assertFalse(app.plan(self.snapshot(), opts, self.journal)[0])
+        self.now += timedelta(hours=48)
+        ready = app.plan(self.snapshot(), opts, self.journal)[0]
+        self.assertEqual({x[1] for x in ready}, {CORE, APP, OS, HACS, "update.supervisor"})
+
+    def test_exclusions_win(self):
+        self.opts.update(excluded_entities=[CORE, FW, APP, HACS], firmware_entities=[FW],
+                         system_entities=["*"], community_entities=["*"])
+        self.assertEqual([x[1] for x in app.plan(self.snapshot(), self.opts, {})[0]], [OS])
+
+    def test_community_requires_stable_tag(self):
+        self.opts.update(core_policy="disabled", community_entities=["*"])
+        for tag in ("v2.0.0-rc.1", "2.0b1", "main", "abcde123", "v2.0.0", "2026.12.4"):
+            self.states[HACS] = update(new=tag)
+            self.assertEqual(bool(app.plan(self.snapshot(), self.opts, {})[0]),
+                             tag in ("v2.0.0", "2026.12.4"))
+
+    def test_window(self):
+        for hour in range(24):
+            self.assertEqual(app.in_window(self.now.replace(hour=hour, minute=59), self.opts),
+                             hour in (3, 4))
+            self.assertEqual(app.in_window(self.now.replace(hour=hour), dict(self.opts, start_hour=23)),
+                             hour in (23, 0))
+
+    def test_no_retry_after_ack_same_day(self):
+        self.tick()
+        self.opts["acknowledge"] = 1
+        self.tick()
+        self.tick()
+        self.assertNotIn("pending", self.journal)
+
+    def test_no_restart_after_cutoff(self):
+        self.opts.update(core_policy="disabled", community_entities=["*"])
+        self.tick()
+        self.now += timedelta(hours=2)
+        self.states[HACS]["attributes"]["installed_version"] = "2"
+        self.tick()
+        self.assertNotIn("services/homeassistant/restart", [c.args[0] for c in self.req.call_args_list])
+
+    def test_renamed_core_policy(self):
+        self.system[APP] = "core"
+        self.states[APP] = update("2026.11.1", "2026.12.2")
+        self.opts.update(core_policy="disabled", system_entities=["*"], excluded_entities=[OS])
+        self.tick()
+        self.req.assert_not_called()
+
+
+    def test_preflight_crosses_cutoff(self):
+        snap = self.snapshot()
+        self.snap.side_effect = [snap, (self.now.replace(hour=5), *snap[1:])]
+        self.tick()
+        self.req.assert_not_called()
+
+    def test_uncertain_restart_blocks_next_install(self):
+        self.opts.update(core_policy="disabled", community_entities=["*"])
+        self.tick()
+        self.states[HACS]["attributes"]["installed_version"] = "2"
+        self.req.side_effect = TimeoutError()
+        with self.assertLogs(app.LOG, level="ERROR"), self.assertRaises(TimeoutError):
+            self.tick()
+        self.req.reset_mock(side_effect=True)
+        self.journal = json.loads((Path(self.tmp) / "journal.json").read_text())
+        self.opts["system_entities"] = ["*"]
+        self.tick()
+        self.req.assert_not_called()
+        self.opts["acknowledge"] += 1
+        self.tick()
+        self.assertNotIn("pending", self.journal)
+        self.tick()
+        self.assertEqual(self.journal["pending"]["entity"], APP)
+
+    def test_queue_drains_os_last(self):
+        self.opts.update(system_entities=["*"], community_entities=["*"])
+        for entity in [HACS, CORE, APP, OS]:
+            self.tick()
+            self.assertEqual(self.journal["pending"]["entity"], entity)
+            attrs = self.states[entity]["attributes"]
+            attrs["installed_version"] = attrs["latest_version"]
+            self.states[entity]["state"] = "off"
+            self.tick()
+        self.tick()
+        self.assertNotIn("pending", self.journal)
+        self.assertEqual(sum(call.args[0].endswith("/install") for call in self.req.call_args_list), 4)
 
 
 class TestProxy(unittest.TestCase):
