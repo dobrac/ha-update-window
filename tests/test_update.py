@@ -45,6 +45,8 @@ class TestWindow(unittest.TestCase):
         self.req.side_effect = self.api
 
     def api(self, path, payload=None, timeout=30):
+        if path.startswith("states/"):
+            return self.states.get(path.split("/", 1)[1])
         if path == "config":
             return self.config
         if path == "template":
@@ -428,6 +430,81 @@ class TestWindow(unittest.TestCase):
         self.assertTrue(panel.submit(body))
         self.assertFalse(panel.submit(body))
         return panel.commands.get_nowait()
+
+    def test_live_progress_while_install_call_is_blocking(self):
+        panel = self.panel()
+        cmd = self.approved(panel)
+        def install(path, payload=None, timeout=30):
+            if path.endswith("/install"):
+                self.states[HACS]["attributes"].update(in_progress=True, update_percentage=37.5)
+                state = panel.status(live=True)
+                self.assertEqual(state["percent"], 0)
+                self.assertTrue(state["installing"])
+                self.assertEqual(state["install_percent"], 37.5)
+            return self.api(path, payload, timeout)
+        self.req.side_effect = install
+        app.tick(self.opts, self.journal, command=cmd)
+        self.req.assert_called_with("states/" + HACS, timeout=2)
+        self.states[HACS]["attributes"]["in_progress"] = False
+        self.confirm(HACS)
+        state = app.Panel(self.opts).status(live=True)
+        self.assertEqual(state["percent"], 25)
+        self.assertIsNone(state["install_percent"])
+        self.assertFalse(state["installing"])
+
+    def test_progress_handles_zero_legacy_values_and_unknown_totals(self):
+        attrs = self.states[CORE]["attributes"]
+        for active, reported, expected in (
+                (False, 99, (False, None)), (True, None, (True, None)),
+                (True, 0, (True, 0)), (True, 100, (True, 100)),
+                (0, None, (True, 0)), (45, None, (True, 45)),
+                (True, True, (True, None)), (True, 101, (True, None)),
+                (True, -1, (True, None)), (True, "50", (True, None))):
+            attrs.update(in_progress=active, update_percentage=reported)
+            self.assertEqual(app.install_progress(CORE), expected)
+        self.states[CORE]["state"] = "unavailable"
+        self.assertEqual(app.install_progress(CORE), (False, None))
+
+    def test_install_status_timeout_preserves_queue(self):
+        self.tick()
+        before = app.load_journal()
+        self.req.side_effect = TimeoutError()
+        state = app.Panel(self.opts).status(live=True)
+        self.assertIsNone(state["install_percent"])
+        self.assertEqual(state["pending"], CORE)
+        self.assertEqual(state["percent"], 0)
+        self.assertEqual(before, app.load_journal())
+
+    def test_scheduled_progress_persists_and_follows_eligible_queue(self):
+        panel = app.Panel(self.opts)
+        self.opts.update(system_entities=["*"])
+        self.tick()
+        self.assertIsNone(panel.status()["run"])
+        self.assertEqual(panel.status()["scheduled"]["total"], 3)
+        self.confirm(CORE)
+        self.journal = app.load_journal()
+        self.assertEqual(panel.status()["percent"], 33)
+        self.opts["excluded_entities"] = [OS]
+        self.tick()
+        self.assertEqual(panel.status()["percent"], 50)
+        self.confirm(APP)
+        self.assertNotIn("scheduled", self.journal)
+        self.assertIn("2 of 2 confirmed (100%)", self.journal["last_run"])
+
+    def test_confirmed_install_percentage_during_restart(self):
+        self.opts.update(core_policy="disabled", community_entities=["*"])
+        self.tick()
+        self.confirm(HACS)
+        self.req.reset_mock()
+        state = app.Panel(self.opts).status(live=True)
+        self.assertTrue(state["restarting"])
+        self.assertEqual(state["percent"], 100)
+        self.assertIsNone(state["install_percent"])
+        self.req.assert_not_called()
+        self.now += timedelta(minutes=1)
+        self.boot = self.now
+        self.tick()
+        self.assertIn("100%", app.load_journal()["last_run"])
 
     def test_manual_whole_workflow_after_backup_and_reload(self):
         panel = self.panel()

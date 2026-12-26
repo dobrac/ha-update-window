@@ -29,7 +29,12 @@ li{padding:14px 0;border-bottom:1px solid var(--edge);overflow-wrap:anywhere}li:
 #live{margin-bottom:16px;border:1px solid var(--accent)}
 #stop{margin-top:16px}#last{margin:14px 0 0}#last:empty,#error:empty{display:none}
 dialog{max-width:min(430px,94vw)}dialog::backdrop{background:#08191f99}dialog .actions{margin-top:22px}
-progress{width:100%;margin-top:12px;accent-color:#00756e}
+progress{display:block;width:100%;margin:8px 0 0;height:12px;accent-color:var(--accent)}
+#percent,#installPercent{color:var(--accent);font-variant-numeric:tabular-nums;flex:none}
+#percent{font-size:24px;letter-spacing:-.6px}
+#install{border-top:1px solid var(--edge);margin-top:16px;padding-top:14px}
+#installName{overflow-wrap:anywhere;min-width:0;font-size:15px}
+#installProgress{height:8px}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -52,7 +57,13 @@ progress{width:100%;margin-top:12px;accent-color:#00756e}
 </section>
 <p id="marketNote" role="status"></p>
 <section id="live" hidden aria-live="polite">
-<h2 id="progressTitle"></h2><progress id="progress"></progress><p id="detail"></p>
+<div class="row"><h2 id="progressTitle"></h2><strong id="percent"></strong></div>
+<progress id="progress" max="100" aria-label="Updates confirmed"></progress>
+<div id="install" hidden>
+<div class="row"><span id="installName"></span><strong id="installPercent"></strong></div>
+<progress id="installProgress" max="100" aria-labelledby="installName"></progress>
+</div>
+<p id="detail"></p>
 <button id="stop">Stop after current update</button>
 </section>
 <section>
@@ -126,6 +137,37 @@ async function review(explicit=false){
  }catch(e){el('note').textContent='Review unavailable.';el('error').textContent=e.message}
  finally{checking=false;buttons()}
 }
+function showProgress(){
+ const batch=state.run||state.scheduled;
+ el('live').hidden=!(batch||state.busy||state.pending);
+ el('stop').hidden=!state.run;
+ el('progress').hidden=el('percent').hidden=!batch;
+ if(batch){
+  el('progressTitle').textContent=(state.scheduled?'Scheduled · ':'')+batch.confirmed+' of '+batch.total+' confirmed';
+  el('percent').textContent=state.percent+'%';
+  el('progress').value=state.percent;
+ }else{
+  el('progressTitle').textContent=state.restarting?'Waiting for Home Assistant':state.installing?'Installing update':state.pending?'Waiting for confirmation':'Checking request…';
+ }
+ el('install').hidden=!state.installing;
+ if(state.installing){
+  el('installName').textContent='Installing '+state.pending+' → '+state.target;
+  const value=state.install_percent;
+  el('installPercent').textContent=value==null?'':value+'%';
+  if(value==null)el('installProgress').removeAttribute('value');
+  else el('installProgress').value=value;
+ }
+ let detail=batch?.status||'Checking the queue…';
+ if(state.pending)detail=state.installing?'':'Waiting for '+state.pending+' to confirm '+state.target+'.';
+ if(stopped)detail='Stop requested. Any active installation can finish.';
+ if(state.restarting)detail=state.restart_delayed?
+  'Check Core logs and restart Core if needed. The queue will resume automatically.':
+  'Checking for a fresh Core startup. The queue will resume automatically.';
+ else if(state.restart_due&&batch?.remaining.length)detail+=' Core will restart once after the queue if needed.';
+ if(state.issue)detail+=(detail?' · ':'')+state.issue;
+ el('detail').textContent=detail;
+ el('detail').hidden=!detail;
+}
 async function poll(){
  if(polling)return;
  polling=true;
@@ -137,20 +179,11 @@ async function poll(){
   el('delay').textContent='Skip the '+state.delay+'-hour delay for this run only';
   el('skip').parentElement.hidden=!state.delay;
   if(before?.pending&&!state.pending)el('marketNote').textContent='';
-  el('last').textContent=state.run?'':state.last||'';
-  const run=state.run;
-  el('live').hidden=!(run||state.busy||state.pending);
-  el('progress').hidden=el('stop').hidden=!run;
-  if(run||state.pending||state.busy){
+  el('last').textContent=state.run||state.scheduled?'':state.last||'';
+  showProgress();
+  if(state.run||state.pending||state.busy){
    plan=null;el('confirm').close();
-   el('progressTitle').textContent=state.restarting?'Waiting for Home Assistant':run?run.confirmed+' of '+run.total+' confirmed':state.pending?'Waiting for confirmation':'Checking request…';
-   if(run){el('progress').max=run.total;el('progress').value=run.confirmed}
-   el('detail').textContent=state.restarting?
-     (state.restart_delayed?'Check Core logs and restart Core if needed. The queue will resume automatically.':'Checking for a fresh Core startup. The queue will resume automatically.'):
-     stopped?'Stop requested. Any active installation can finish.':state.pending?'Waiting for '+state.pending:run?.status||'Checking the queue…';
-   if(state.restart_due&&!state.restarting&&run?.remaining.length)el('detail').textContent+=' Core will restart once after the queue if needed.';
-   if(state.issue)el('detail').textContent+=' · '+state.issue;
-   render(run?.remaining||[]);el('note').textContent='Remaining updates in this run.';
+   render(state.run?.remaining||state.scheduled?.remaining||[]);el('note').textContent='Remaining updates in this run.';
   }else if(!before||before.run||before.pending||before.busy||before.last!==state.last){
    stopped=false;await review();
   }

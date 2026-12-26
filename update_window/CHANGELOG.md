@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+- Show the percentage of confirmed updates alongside the count for manual and scheduled queues.
+- Show a separate live percentage for the current install when Home Assistant provides one. Otherwise, show an activity bar while the install is running.
+- Keep restart verification visible after the queue reaches 100% confirmed.
+
 ## 0.4.0
 
 - Install eligible community updates one at a time and request one Core restart at the end of the queue. A scheduled Core upgrade runs after the integrations and can cover the restart.

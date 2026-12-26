@@ -31,6 +31,14 @@ A manual run opens a one-time window starting immediately, for the configured wi
 
 The saved queue contains only reviewed entities and versions. Newly offered or changed releases cannot join it. Exclusions, firmware selection, skipped versions, backup checks and the same-day retry guard still apply. If the window ends, no more manual installs start. The normal schedule stays independent, including if you stop a manual run during scheduled hours.
 
+## Reading progress
+
+Open **Update Window → Open Web UI** during a manual or scheduled run. The panel refreshes every four seconds.
+
+- **Queue progress** counts confirmed versions. For example, 2 of 4 confirmed means 50%, regardless of how long each update takes. The manual queue contains the reviewed versions. The scheduled total can change as offers become eligible or unavailable.
+- **Current install** shows the percentage reported by the update entity. When only a busy signal is available, the activity bar runs without a number. The app still waits for the expected version before counting the update as confirmed.
+- **Core startup** is a separate step. The panel can show 100% of updates confirmed while it verifies the restart. The run finishes once verification succeeds.
+
 ## Automatic updates
 
 **Live mode is the default on fresh installs.** Enable **Preview only** before starting if you want to review the plan without calling any actions. Preview counts toward the 48-hour delay. Open **Log** to see detected update IDs, groups, versions and eligibility. Save changes under **Configuration** and restart this app to apply them.

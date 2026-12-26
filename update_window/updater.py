@@ -8,7 +8,7 @@ import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Empty, Full, Queue
 from threading import Lock, Thread
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.client import HTTPConnection
 from pathlib import Path
 
@@ -295,10 +295,15 @@ def manual_open(now, journal):
     return bool(run and run["start"] <= now.timestamp() < run["end"])
 
 
+def percent(run):
+    # Round down so an unconfirmed update never displays as a finished queue.
+    return run["confirmed"] * 100 // run["total"]
+
+
 def finish_run(journal, message):
     run = journal.pop("manual", None)
     if run:
-        journal["last_run"] = f"{message} {run['confirmed']} of {run['total']} confirmed."
+        journal["last_run"] = f"{message} {run['confirmed']} of {run['total']} confirmed ({percent(run)}%)."
     else:
         journal["last_run"] = message
     LOG.info("%s", journal["last_run"])
@@ -324,6 +329,7 @@ def start_run(snap, opts, journal, command):
         finish_run(journal, "Run not started. Check today's backup and try again.")
         return False
     start = snap[0].timestamp()
+    journal.pop("scheduled", None)
     journal["manual"] = dict(start=start, end=start + opts["window_hours"] * 3600,
                              skip=command["skip"], remaining=targets(ready),
                              total=len(ready), confirmed=0)
@@ -421,6 +427,11 @@ def reconcile(snap, opts, journal):
             # This Core upgrade already loaded the preceding integration updates.
             del journal["restart"]
         del journal["pending"]
+        if batch := journal.get("scheduled"):
+            if confirmed:
+                batch["confirmed"] += 1
+            else:
+                journal.pop("scheduled")
         if run := journal.get("manual"):
             if not confirmed:
                 finish_run(journal, "Run stopped after manual acknowledgement.")
@@ -468,9 +479,29 @@ def clear_rejection(snap, journal, command, opts):
     if attempts.get(entity, [None, None])[1] == pending["new"]:
         del attempts[entity]
     del journal["pending"]
+    journal.pop("scheduled", None)
     finish_run(journal, f"Cleared rejected request for {entity}. Review the queue to run again.")
     save(journal)
     notify(journal["last_run"])
+
+
+def scheduled_progress(journal, now, opts, ready, blocker):
+    """Display only. Scheduled updates still follow the latest eligible offers."""
+    batch = journal.get("scheduled")
+    if not batch or journal.get("pending"):
+        return
+    if not ready and not journal.get("restart"):
+        if batch["confirmed"] == batch["total"]:
+            journal["last_run"] = (f"Scheduled updates complete. {batch['confirmed']} of "
+                                   f"{batch['total']} confirmed (100%).")
+        journal.pop("scheduled")
+    elif not in_window(now, opts) and not waiting_for_core(journal):
+        journal.pop("scheduled")
+    else:
+        batch["status"] = blocker or ("Checking updates." if ready else "Checking Core startup.")
+        batch["remaining"] = targets(ready)
+        if ready:
+            batch["total"] = batch["confirmed"] + len(ready)
 
 
 def tick(opts, journal, previous_report=None, command=None):
@@ -526,6 +557,8 @@ def tick(opts, journal, previous_report=None, command=None):
             finish_run(journal, "Run complete.")
             run = None
         save(journal)
+    if not run:
+        scheduled_progress(journal, now, opts, ready, blocker)
     if run and not ready and not waiting:
         # Keep the reviewed queue through temporary unavailability.
         if any(snap[1].get(item[0], {}).get("state") in (None, "unknown", "unavailable")
@@ -539,6 +572,8 @@ def tick(opts, journal, previous_report=None, command=None):
             return report
         if run and not run["remaining"]:
             finish_run(journal, "Run complete.")
+        if not run:
+            scheduled_progress(journal, now, opts, ready, blocker)
         save(journal)
         notify("Core restart verified. Update Window has resumed.")
         return report
@@ -607,6 +642,12 @@ def tick(opts, journal, previous_report=None, command=None):
     if run:
         run["remaining"].remove(list(candidate[1:]))
         run["status"] = f"Waiting for {entity} to report {new}."
+    else:
+        window = (now - timedelta(hours=opts["start_hour"])).date().isoformat()
+        batch = journal.get("scheduled", {})
+        done = batch["confirmed"] if batch.get("window") == window else 0
+        journal["scheduled"] = dict(window=window, confirmed=done, total=done + len(ready),
+                                    remaining=targets(ready[1:]))
     journal["pending"] = dict(entity=entity, group=group, new=new, preflight=True, start=check[0].timestamp(),
                               ack=opts["acknowledge"])
     save(journal)  # Write before the POST. A restart or timeout must never cause a replay.
@@ -632,6 +673,24 @@ def load_journal():
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def install_progress(entity):
+    """Read one live update even while the scheduler is blocked on update.install."""
+    try:
+        row = request("states/" + entity, timeout=2)
+        if not row or row.get("state") not in ("on", "off"):
+            return False, None
+        attrs = row.get("attributes", {})
+        active = attrs.get("in_progress")
+        # Older integrations put the percentage in in_progress, including zero.
+        value = attrs.get("update_percentage") if active is True else active
+        if type(value) in (int, float) and 0 <= value <= 100:
+            return True, value
+        return active is True, None
+    except Exception:
+        # A reboot or an unavailable entity must not break the rest of the panel.
+        return False, None
+
+
 class Panel:
     """Readers see atomic journal snapshots. Only the scheduler performs actions."""
 
@@ -643,11 +702,17 @@ class Panel:
         self.csrf = secrets.token_urlsafe(32)
         self.processing = False
 
-    def status(self):
+    def status(self, *, live=False):
         journal = load_journal()
         pending = journal.get("pending", {})
         run = journal.get("manual")
+        batch = run or journal.get("scheduled")
+        active, progress = False, None
+        if live and pending and not waiting_for_core(journal):
+            active, progress = install_progress(pending["entity"])
         return dict(run=run, pending=pending.get("entity"), last=journal.get("last_run"),
+                    scheduled=journal.get("scheduled"), percent=percent(batch) if batch else None,
+                    installing=active, install_percent=progress,
                     restarting=waiting_for_core(journal), restart_due=bool(journal.get("restart")),
                     restart_delayed=bool(journal.get("restart", {}).get("warned")),
                     issue=pending.get("issue"),
@@ -753,7 +818,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return self.reply(503, {"error": "Marketplace status unavailable. Reopen this page to retry."})
         if self.path == "/status":
-            return self.reply(200, self.server.panel.status())
+            return self.reply(200, self.server.panel.status(live=True))
         if self.path in ("/review", "/review?skip=1"):
             try:
                 result = self.server.panel.review(self.path.endswith("=1"))

@@ -1,5 +1,5 @@
 name: Update Window
-version: "0.4.0"
+version: "0.4.1"
 slug: update_window
 url: https://github.com/dobrac/ha-update-window
 description: Schedule selected system, community and firmware updates after a backup.
