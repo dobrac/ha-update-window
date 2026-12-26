@@ -404,8 +404,100 @@ class TestWindow(unittest.TestCase):
         self.assertFalse(app.Ingress.verify_request(None, None, ("172.30.32.5", 123)))
 
 
+    def test_marketplace_approval_holds_only_marketplace(self):
+        panel = self.panel()
+        for accepted in (False, None):
+            self.states[HACS]["marketplace_accepted"] = accepted
+            result = panel.review(True)
+            self.assertEqual(result["held"], 1)
+            self.assertEqual([r[0] for r in result["targets"]], [CORE, APP, OS])
+        self.states[HACS]["marketplace_accepted"] = True
+        self.assertIn(HACS, [r[0] for r in panel.review(True)["targets"]])
+        self.req.assert_not_called()
+
+    def legacy_rejection(self):
+        panel = self.panel()
+        self.journal.update(pending=dict(group="community", entity=HACS, new="2", start=123, ack=0),
+                            attempts={HACS: ["2026-12-26","2"], APP: ["2026-12-26","2"]},
+                            manual=dict(confirmed=0,total=3,remaining=[]))
+        app.save(self.journal)
+        command = dict(action="clear_rejection", token=panel.csrf, start=123,
+                       entity=HACS, confirmed=True)
+        return panel, command
+
+    def test_legacy_recovery_allows_review_without_installing(self):
+        panel, command = self.legacy_rejection()
+        self.states[HACS]["marketplace_accepted"] = True
+        for bad in (dict(confirmed=False), dict(token="wrong"), dict(start=30), dict(entity=APP)):
+            self.assertFalse(panel.submit(dict(command, **bad)))
+        self.assertTrue(panel.submit(command))
+        app.tick(self.opts, self.journal, command=panel.commands.get_nowait())
+        self.assertIsNone(panel.status()["pending"])
+        self.assertIsNone(panel.status()["run"])
+        self.assertIn(APP, app.load_journal()["attempts"])
+        self.assertNotIn(HACS, app.load_journal()["attempts"])
+        self.assertIn(HACS, [r[0] for r in panel.review(True)["targets"]])
+        self.assertEqual([c.args[0] for c in self.req.call_args_list],
+                         ["services/persistent_notification/create"])
+        self.assertFalse(panel.submit(command))
+
+    def test_never_clear_unverified_or_uncertain_installs(self):
+        panel, command = self.legacy_rejection()
+        with self.assertLogs(app.LOG, level="WARNING"):
+            for row in (update(), dict(update(), marketplace_accepted=False),
+                        dict(update(), marketplace_accepted=True, state="unavailable"),
+                        dict(update(old="2"), marketplace_accepted=True),
+                        dict(update(), marketplace_accepted=True, attributes=dict(in_progress=True,installed_version="1"))):
+                self.states[HACS] = row
+                app.tick(self.opts, self.journal, command=command)
+                self.assertIn("pending", self.journal)
+        self.journal["pending"].update(preflight=True, issue="TimeoutError")
+        app.save(self.journal)
+        self.assertFalse(panel.submit(command))
+        self.req.assert_not_called()
+
+
+class TestMarketplace(unittest.TestCase):
+    def exchange(self, *answers, accept=False):
+        with patch.dict(os.environ, SUPERVISOR_TOKEN="test"), patch.object(app, "connect") as conn:
+            ws = conn.return_value.__enter__.return_value
+            frames = [{"type":"auth_required"}, {"type":"auth_ok"}]
+            for i, result in enumerate(answers, 1):
+                frames.append(dict(type="result", success=True, id=i, result=result))
+            ws.recv.side_effect = [json.dumps(msg) for msg in frames]
+            result = app.marketplace(accept=accept)
+            sent = [json.loads(c.args[0])["type"] for c in ws.send.call_args_list]
+            self.assertIsNone(conn.call_args.kwargs["proxy"])
+            self.assertEqual(conn.call_args.args[0], "ws://supervisor/core/websocket")
+            return result, sent
+
+    def test_check_does_not_accept(self):
+        self.assertEqual(self.exchange({"warning_accepted":False}),
+                         (False, ["auth", "marketplace/info"]))
+        self.assertEqual(self.exchange({"warning_accepted":True}, accept=True),
+                         (True, ["auth", "marketplace/info"]))
+
+    def test_accept_requires_readback(self):
+        for value in (True,False):
+            result, sent = self.exchange({"warning_accepted":False}, None, {"warning_accepted":value},
+                                         accept=True)
+            self.assertEqual(result, value)
+            self.assertEqual(sent, ["auth", "marketplace/info", "marketplace/warning/accept",
+                                    "marketplace/info"])
+
+    def test_recognized_rejection_with_no_raw_body_leak(self):
+        with patch.dict(os.environ, SUPERVISOR_TOKEN="test"), patch.object(app, "HTTPConnection") as ctor:
+            conn = ctor.return_value
+            msg = {"message":"Open the Marketplace and read the warning first. private content"}
+            conn.getresponse.return_value = Mock(status=500, read=Mock(return_value=json.dumps(msg)))
+            with self.assertRaisesRegex(RuntimeError, "Marketplace warning not accepted") as thrown:
+                app.request("services/update/install", {"entity_id":HACS})
+            self.assertNotIn("private content", str(thrown.exception))
+
+
 class TestProxy(unittest.TestCase):
-    def test_snapshot_proxy(self):
+    @patch.object(app, "marketplace", return_value=False)
+    def test_snapshot_proxy(self, marketplace_check):
         rows = [{"entity_id": "update.x", "state": "on"}, {"entity_id": "person.x"}]
         template = ["2026-12-26T03:15:00+01:00", [], ["update.hacs_item"], ["update.x"], []]
         with patch.dict(os.environ, SUPERVISOR_TOKEN="test"), patch.object(app, "HTTPConnection") as ctor:
@@ -415,6 +507,8 @@ class TestProxy(unittest.TestCase):
             now, states, _, community, _ = app.snapshot()
             self.assertEqual(now.hour, 3)
             self.assertEqual(list(states), ["update.x"])
+            self.assertIs(states["update.x"]["marketplace_accepted"], False)
+            marketplace_check.assert_called_once_with()
             self.assertEqual(community, {"update.hacs_item", "update.x"})
             self.assertEqual(conn.request.call_args.args[3]["Authorization"], "Bearer test")
             self.assertEqual(conn.request.call_args.args[:2], ("POST", "/core/api/template"))

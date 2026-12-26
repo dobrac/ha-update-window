@@ -1,5 +1,21 @@
 # Update Window
 
+## Marketplace approval
+
+Home Assistant records the Marketplace warning per account. Update Window connects through Supervisor, which can use a different account from your browser. The approval can also apply to other apps using that same account. Read the community software warning in **Settings → Marketplace** before deciding.
+
+Open **Update Window → Open Web UI**. If the approval panel appears and you agree, check the box and select **Accept for Update Window**. The app asks Core to record the approval for its connection and verifies the result. It never accepts automatically. Until approval can be verified, Marketplace offers stay out of the queue. Separate HACS, system and firmware selections keep their own rules.
+
+### Recover from a previously rejected request
+
+If an older version paused after a Marketplace rejection, check **Settings → System → Logs → Home Assistant Core** for the relevant update.install entry. Only use these steps when Core explicitly says the Marketplace warning blocked the request.
+
+1. Complete Marketplace approval in the app if you agree. Check that the old version is still installed and no installation is underway.
+2. With preview off, confirm those checks and select **Clear rejected request**. This ends the old manual run and releases the same-day hold only for the rejected version. It does not initiate a new install.
+3. Review the refreshed queue. To retry immediately, select **Skip the 48-hour delay for this run only** if needed, then **Run now → Start updates**. Normal scheduled updates remain enabled.
+
+An unresolved timeout, restart or other error needs investigation. If the target version is already installed, let the app confirm it. Do not clear the request.
+
 ## Run the full workflow manually
 
 Open **Settings → Apps → Update Window → Open Web UI**. The app must be running. Use **Start** first if needed.

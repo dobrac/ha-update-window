@@ -19,13 +19,17 @@ The default policy waits **48 hours** after first seeing each offer, then starts
 
 This package requires the Home Assistant Core API, which grants the app administrator-level access through the Supervisor proxy. The control panel runs behind Home Assistant ingress with no port published to the host. The updater does not request the Docker socket, host mounts or a Supervisor manager role.
 
+## Marketplace
+
+Open the app’s Web UI to review Marketplace approval for the account used by Supervisor. Until verified, Marketplace updates are held back. [Approval and recovery instructions](update_window/DOCS.md#marketplace-approval).
+
 ## Run now
 
 Open **Update Window → Open Web UI** and choose **Test run** to inspect the entire queue without applying changes. To test real upgrades immediately, tick **Skip the 48-hour delay for this run only**, check the list, and choose **Run now → Start updates**. The run uses your existing backup checks and restart policy. [Manual workflow and stop controls](update_window/DOCS.md#run-the-full-workflow-manually).
 
 ## Check the source
 
-Run `python3 -B -m unittest discover -s tests -v` from the repository root with Python 3.11+ and PyYAML. Tests simulate the Core API, the update entities and the clock. The app itself uses only the Python standard library. The container and real device updates still need live validation.
+Run `python3 -B -m unittest discover -s tests -v` from the repository root with Python 3.11+, PyYAML and `websockets==16.0`. Tests simulate the Core API, the update entities and the clock. The app uses the Python standard library and websockets for the local Marketplace API. The container and real device updates still need live validation.
 
 ## References
 

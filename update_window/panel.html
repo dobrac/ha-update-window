@@ -25,6 +25,7 @@ button:hover:enabled{filter:brightness(.92)}button:disabled{opacity:.5;cursor:de
 ol{list-style:none;padding:0;margin:6px 0 0}
 li{padding:14px 0;border-bottom:1px solid var(--edge);overflow-wrap:anywhere}li:last-child{border:0}li small{display:block;font-variant-numeric:tabular-nums}
 #info,#last,#note,#error{font-size:14px}#error,#warning{color:var(--warn)}
+#market,#recovery,#marketNote:not(:empty){margin-bottom:16px}#marketNote:empty{display:none}
 #live{margin-bottom:16px;border:1px solid var(--accent)}
 #stop{margin-top:16px}#last{margin:14px 0 0}#last:empty,#error:empty{display:none}
 dialog{max-width:min(430px,94vw)}dialog::backdrop{background:#08191f99}dialog .actions{margin-top:22px}
@@ -35,6 +36,21 @@ progress{width:100%;margin-top:12px;accent-color:#00756e}
 <body>
 <main>
 <header><strong><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11a9 9 0 1 0-2 7M21 4v7h-7M12 7v5l3 2"/></svg>Update Window</strong><span class="badge" id="mode">Connecting</span></header>
+<section id="market" hidden>
+<h2>Marketplace approval</h2>
+<p>Home Assistant requires the account used by this app to accept the Marketplace warning. Approval applies to that account, which may be shared with other apps.</p>
+<p>Community projects run inside Home Assistant. The Home Assistant project does not audit or test them. They can access your data, compromise security or break your system. Review the authors and maintain backups.</p>
+<label><input type="checkbox" id="consent">I have read and accept the Marketplace warning for this account.</label>
+<button id="approve" disabled>Accept for Update Window</button>
+</section>
+<section id="recovery" hidden>
+<h2>Clear a rejected Marketplace request</h2>
+<p id="rejected"></p>
+<p>Use this only if the Core log says the Marketplace warning blocked the request. This ends the old queue and allows the same version to be reviewed again. Normal scheduling still applies.</p>
+<label><input type="checkbox" id="verified">I verified the warning rejection and no install is running.</label>
+<button id="clear" disabled>Clear rejected request</button>
+</section>
+<p id="marketNote" role="status"></p>
 <section id="live" hidden aria-live="polite">
 <h2 id="progressTitle"></h2><progress id="progress"></progress><p id="detail"></p>
 <button id="stop">Stop after current update</button>
@@ -63,7 +79,7 @@ progress{width:100%;margin-top:12px;accent-color:#00756e}
 <script>
 'use strict';
 const el=id=>document.getElementById(id);
-let state=null, plan=null, checking=false, posting=false, polling=false, stopped=false;
+let accepted=null, recoveryId=null, state=null, plan=null, checking=false, posting=false, polling=false, stopped=false;
 async function api(url,data){
  const r=await fetch('./'+url,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'});
  const value=await r.json();
@@ -75,6 +91,12 @@ function buttons(){
  el('run').disabled=!!blocked||!plan?.offer||state.preview;
  el('review').disabled=el('skip').disabled=!!blocked;
  el('stop').disabled=posting||stopped;
+ el('approve').disabled=posting||!state||!el('consent').checked;
+ const canClear=accepted===true&&state?.recoverable&&!state.preview&&!state.uncertain;
+ if(state?.pending_start!==recoveryId){el('verified').checked=false;recoveryId=state?.pending_start}
+ el('recovery').hidden=!canClear;
+ el('clear').disabled=!canClear||posting||state.busy||!el('verified').checked;
+ if(canClear)el('rejected').textContent=state.pending+' → '+state.target+' has not been confirmed.';
 }
 function render(items){
  el('count').textContent=String(items.length);
@@ -95,6 +117,7 @@ async function review(explicit=false){
   if(state?.run||state?.pending)return;
   plan=result;render(plan.targets);
   const info=[plan.reason|| (plan.fresh?'Recent backup available.':'A new backup is required before installation.')];
+  if(plan.held)info.push(plan.held+' waiting for Marketplace approval or verification.');
   if(plan.delayed)info.push(plan.delayed+' waiting for the delay.');
   if(!plan.targets.length)info.push('No eligible updates to install.');
   if(state.preview)info.push('Preview only is on. Turn it off in Configuration to install.');
@@ -108,9 +131,11 @@ async function poll(){
  try{
   const before=state;
   state=await api('status');
+  if(!before)checkMarketplace();
   el('mode').textContent=state.preview?'Preview only':'Live';
   el('delay').textContent='Skip the '+state.delay+'-hour delay for this run only';
   el('skip').parentElement.hidden=!state.delay;
+  if(before?.pending&&!state.pending)el('marketNote').textContent='';
   el('last').textContent=state.run?'':state.last||'';
   const run=state.run;
   el('live').hidden=!(run||state.busy||state.pending);
@@ -120,6 +145,7 @@ async function poll(){
    el('progressTitle').textContent=run?run.confirmed+' of '+run.total+' confirmed':state.pending?'Waiting for confirmation':'Checking request…';
    if(run){el('progress').max=run.total;el('progress').value=run.confirmed}
    el('detail').textContent=state.uncertain?'Verify Core restart and acknowledge in Configuration.':stopped?'Stop requested. Any active installation can finish.':state.pending?'Waiting for '+state.pending:run?.status||'Checking the queue…';
+   if(state.issue)el('detail').textContent+=' · '+state.issue;
    render(run?.remaining||[]);el('note').textContent='Remaining updates in this run.';
   }else if(!before||before.run||before.pending||before.busy||before.last!==state.last){
    stopped=false;await review();
@@ -127,11 +153,35 @@ async function poll(){
  }catch(e){state=null;plan=null;el('mode').textContent='Reconnecting';el('note').textContent='Waiting for Home Assistant…'}
  finally{polling=false;buttons()}
 }
+async function checkMarketplace(){
+ try{
+  accepted=(await api('marketplace')).accepted;
+  el('market').hidden=accepted!==false;
+ }catch(e){el('marketNote').textContent=e.message}
+ finally{buttons()}
+}
+el('consent').onchange=el('verified').onchange=buttons;
+el('approve').onclick=async()=>{
+ if(!state||posting||!el('consent').checked)return;
+ posting=true;buttons();
+ try{
+  const result=await api('command',{action:'accept_marketplace',token:state.token,confirmed:true});
+  if(result.accepted){
+   accepted=true;el('market').hidden=true;el('marketNote').textContent='Marketplace approval verified.';
+   if(!state.pending&&!state.run)await review();
+  }
+ }catch(e){el('marketNote').textContent=e.message}
+ finally{posting=false;buttons()}
+};
+el('clear').onclick=()=>{if(el('verified').checked)send('clear_rejection')};
 async function send(action){
  if(posting||!state)return;
  posting=true;buttons();el('error').textContent='';
  try{
-  await api('command',{action,offer:plan?.offer,token:state.token});
+  const body={action,offer:plan?.offer,token:state.token};
+  if(action==='clear_rejection')Object.assign(body,{confirmed:true,start:state.pending_start,entity:state.pending});
+  await api('command',body);
+  if(action==='clear_rejection'){el('verified').checked=false;el('marketNote').textContent='Checking the rejected request…'}
   plan=null;stopped=action==='stop';await poll();
  }catch(e){plan=null;el('error').textContent=e.message}
  finally{posting=false;buttons()}

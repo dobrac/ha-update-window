@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+
+- Check Marketplace approval for the account used by the app. Hold unapproved Marketplace updates while leaving unrelated eligible updates available.
+- Add an explicit approval step to the Web UI and verify it through Home Assistant Core.
+- Recover a confirmed Marketplace warning rejection from version 0.3.0 without resetting configuration or clearing unrelated retry holds.
+- Show the install request status in the panel without exposing raw API response bodies.
+
 ## 0.3.0
 
 - Open Web UI to test the full queue and start a one-time maintenance window immediately.

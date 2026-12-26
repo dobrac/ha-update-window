@@ -12,6 +12,8 @@ from datetime import datetime
 from http.client import HTTPConnection
 from pathlib import Path
 
+from websockets.sync.client import connect
+
 DATA = Path("/data")
 LOG = logging.getLogger("update_window")
 TEMPLATE = """{% set ns = namespace(system=[]) %}
@@ -50,6 +52,42 @@ def validate(opts):
     return ids
 
 
+def marketplace(*, accept=False):
+    """Use the same Supervisor identity as update.install. Reads never give consent."""
+    with connect("ws://supervisor/core/websocket", proxy=None, open_timeout=6,
+                 close_timeout=2, compression=None) as ws:
+        def receive():
+            return json.loads(ws.recv(timeout=6))
+
+        if receive().get("type") != "auth_required":
+            raise RuntimeError("Unexpected Core handshake")
+        ws.send(json.dumps({"type": "auth", "access_token": os.environ["SUPERVISOR_TOKEN"]}))
+        if receive().get("type") != "auth_ok":
+            raise RuntimeError("Core WebSocket authorization failed")
+
+        def call(number, action):
+            ws.send(json.dumps({"id": number, "type": action}))
+            response = receive()
+            if response.get("id") != number or response.get("type") != "result":
+                raise RuntimeError("Unexpected Marketplace response")
+            if response.get("success") is not True:
+                if action == "marketplace/info" and response.get("error", {}).get("code") in (
+                        "unknown_command", "not_loaded"):
+                    return None
+                raise RuntimeError("Marketplace command failed")
+            return response.get("result")
+
+        info = call(1, "marketplace/info")
+        if info is None:
+            return None
+        if accept and info.get("warning_accepted") is False:
+            call(2, "marketplace/warning/accept")
+            info = call(3, "marketplace/info")
+        if not isinstance(info, dict) or type(info.get("warning_accepted")) is not bool:
+            raise RuntimeError("Missing Marketplace warning status")
+        return info["warning_accepted"]
+
+
 def request(path, data=None, timeout=30):
     # No redirects or environment proxy. Never forward the token to another host.
     conn = HTTPConnection("supervisor", timeout=timeout)
@@ -60,7 +98,16 @@ def request(path, data=None, timeout=30):
                      None if data is None else json.dumps(data), headers)
         res = conn.getresponse()
         if res.status != 200:
-            raise RuntimeError(f"{path} returned HTTP {res.status}")
+            # Never log arbitrary error bodies, which may contain secrets.
+            hint = ""
+            if path == "services/update/install":
+                try:
+                    message = json.loads(res.read(8192)).get("message", "")
+                    if isinstance(message, str) and "open the marketplace and read the warning" in message.lower():
+                        hint = ". Marketplace warning not accepted. Open Update Window's Web UI."
+                except (ValueError, AttributeError, OSError):
+                    pass
+            raise RuntimeError(f"{path} returned HTTP {res.status}{hint}")
         raw = res.read()
         return json.loads(raw) if not path.startswith("services/") else None
     finally:
@@ -74,6 +121,16 @@ def snapshot():
     now = datetime.fromisoformat(stamp)
     if now.tzinfo is None:
         raise ValueError("Home Assistant time has no offset")
+    offered = [entity for entity in market if entity.startswith("update.")
+               and states.get(entity, {}).get("state") == "on"]
+    if offered:
+        try:
+            accepted = marketplace()
+        except Exception as exc:
+            LOG.warning("Marketplace check unavailable (%s)", type(exc).__name__)
+            accepted = None
+        for entity in offered:
+            states[entity]["marketplace_accepted"] = accepted
     return now, states, dict(system), set(hacs + market), set(backup)
 
 
@@ -156,7 +213,11 @@ def plan(snap, opts, journal, *, skip_delay=False):
                 since = min(since, now.timestamp())
                 seen[entity] = {"target": target, "since": since}
                 due = since + opts["delay_hours"] * 3600
-                if skip_delay or now.timestamp() >= due:
+                if row.get("marketplace_accepted", True) is False:
+                    status = "Marketplace warning required. Open Update Window Web UI"
+                elif row.get("marketplace_accepted", True) is None:
+                    status = "Marketplace check unavailable"
+                elif skip_delay or now.timestamp() >= due:
                     ready.append((since, entity, group, old, new))
                     status = "eligible"
                 else:
@@ -299,6 +360,34 @@ def reconcile(snap, opts, journal, blocked):
         save(journal)
 
 
+def recoverable(pending):
+    # 0.3.0 did not store the failure reason. Require manual log verification.
+    return (pending.get("group") == "community" and not pending.get("restart_uncertain")
+            and (not pending.get("preflight") or "Marketplace warning not accepted" in pending.get("issue", "")))
+
+
+def clear_rejection(snap, journal, command):
+    """Release only a user-verified refusal, including a 0.3.0 journal entry."""
+    pending = journal.get("pending", {})
+    entity = pending.get("entity")
+    row = snap[1].get(entity, {})
+    attrs = row.get("attributes", {})
+    if (not recoverable(pending)
+            or pending.get("start") != command["start"] or entity != command["entity"]
+            or row.get("marketplace_accepted") is not True or row.get("state") != "on"
+            or busy(attrs) or not attrs.get("installed_version")
+            or attrs["installed_version"] == pending["new"]):
+        LOG.warning("Could not clear rejection. Verify Marketplace, progress and version.")
+        return
+    attempts = journal.get("attempts", {})
+    if attempts.get(entity, [None, None])[1] == pending["new"]:
+        del attempts[entity]
+    del journal["pending"]
+    finish_run(journal, f"Cleared rejected request for {entity}. Review the queue to run again.")
+    save(journal)
+    notify(journal["last_run"])
+
+
 def tick(opts, journal, previous_report=None, command=None):
     if command == "stop":
         if journal.get("manual"):
@@ -306,6 +395,10 @@ def tick(opts, journal, previous_report=None, command=None):
             save(journal)
         return []
     snap = snapshot()
+    if command and command.get("action") == "clear_rejection":
+        if not opts["preview"]:
+            clear_rejection(snap, journal, command)
+        return []
     now = snap[0]
     day = now.date().isoformat()
     if command and not start_run(snap, opts, journal, command):
@@ -380,7 +473,7 @@ def tick(opts, journal, previous_report=None, command=None):
     if run:
         run["remaining"].remove(list(candidate[1:]))
         run["status"] = f"Waiting for {entity} to report {new}."
-    journal["pending"] = dict(entity=entity, group=group, new=new, start=check[0].timestamp(),
+    journal["pending"] = dict(entity=entity, group=group, new=new, preflight=True, start=check[0].timestamp(),
                               ack=opts["acknowledge"])
     save(journal)  # Write before the POST. A restart or timeout must never cause a replay.
     LOG.info("Requesting %s %s -> %s", entity, old, new)
@@ -389,8 +482,13 @@ def tick(opts, journal, previous_report=None, command=None):
         if group == "core" and check[1][entity]["attributes"]["supported_features"] & SPECIFIC_VERSION:
             payload["version"] = new
         request("services/update/install", payload, timeout=7200)
-    except Exception:
-        notify(f"Could not confirm install request for {entity} {new}. Automatic updates paused.")
+    except Exception as exc:
+        detail = str(exc) if type(exc) is RuntimeError and str(exc).startswith(
+            "services/update/install returned HTTP ") else type(exc).__name__
+        journal["pending"]["issue"] = detail
+        save(journal)
+        notify(f"Could not confirm {entity} {new} ({detail}). Check Home Assistant Core logs. "
+               "Automatic updates paused.")
         raise
     return report
 
@@ -416,7 +514,9 @@ class Panel:
         pending = journal.get("pending", {})
         run = journal.get("manual")
         return dict(run=run, pending=pending.get("entity"), last=journal.get("last_run"),
-                    uncertain=bool(pending.get("restart_uncertain")),
+                    uncertain=bool(pending.get("restart_uncertain")), issue=pending.get("issue"),
+                    pending_start=pending.get("start"), recoverable=recoverable(pending),
+                    target=pending.get("new"),
                     busy=self.processing or not self.commands.empty(), token=self.csrf,
                     preview=self.opts["preview"], delay=self.opts["delay_hours"],
                     hours=self.opts["window_hours"], restart=self.opts["restart_after_community"])
@@ -429,7 +529,9 @@ class Panel:
             reason = "An update or manual run is already active."
         if not reason and not fresh and journal.get("backup_day", "") >= snap[0].date().isoformat():
             reason = "Check today's backup before starting another run."
-        delayed = len(journal["seen"]) - len(ready)
+        held = sum(snap[1][entity].get("marketplace_accepted", True) is not True
+                   for entity in journal["seen"])
+        delayed = len(journal["seen"]) - len(ready) - held
         offer = None
         if ready and not reason and self.opts["preview"] is False:
             with self.lock:
@@ -439,13 +541,22 @@ class Panel:
                     self.offers.pop(next(iter(self.offers)))
                 offer = secrets.token_urlsafe(24)
                 self.offers[offer] = (now + 300, dict(skip=skip, targets=targets(ready)))
-        return dict(targets=targets(ready), reason=reason, fresh=fresh, delayed=delayed, offer=offer)
+        return dict(targets=targets(ready), reason=reason, fresh=fresh, delayed=delayed, held=held, offer=offer)
 
     def submit(self, body):
         with self.lock:
             if not isinstance(body, dict) or body.get("token") != self.csrf:
                 return False
-            if body.get("action") == "stop":
+            if body.get("action") == "clear_rejection":
+                state = self.status()
+                if (body.get("confirmed") is not True or state["preview"] or state["busy"]
+                        or not state["recoverable"] or state["uncertain"]
+                        or state["pending_start"] != body.get("start")
+                        or state["pending"] != body.get("entity")):
+                    return False
+                command = dict(action="clear_rejection", start=state["pending_start"],
+                               entity=state["pending"])
+            elif body.get("action") == "stop":
                 if not load_journal().get("manual"):
                     return False
                 command = "stop"
@@ -495,6 +606,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split("?")[0] == "/":
             return self.reply(200, Path(__file__).with_name("panel.html").read_bytes(), "text/html; charset=utf-8")
+        if self.path == "/marketplace":
+            try:
+                return self.reply(200, {"accepted": marketplace()})
+            except Exception:
+                return self.reply(503, {"error": "Marketplace status unavailable. Reopen this page to retry."})
         if self.path == "/status":
             return self.reply(200, self.server.panel.status())
         if self.path in ("/review", "/review?skip=1"):
@@ -516,6 +632,16 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
         except (ValueError, RecursionError):
             return self.reply(400, {})
+        if isinstance(body, dict) and body.get("action") == "accept_marketplace":
+            if body.get("token") != self.server.panel.csrf or body.get("confirmed") is not True:
+                return self.reply(403, {"error": "Explicit Marketplace confirmation required."})
+            try:
+                accepted = marketplace(accept=True)
+            except Exception:
+                accepted = False
+            if accepted is not True:
+                return self.reply(503, {"error": "Approval could not be verified. Reopen this page to retry."})
+            return self.reply(200, {"accepted": True})
         if not self.server.panel.submit(body):
             return self.reply(409, {"error": "Review expired or another run is active. Check again."})
         self.reply(202, {"accepted": True})
