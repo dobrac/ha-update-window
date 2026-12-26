@@ -32,8 +32,8 @@ configuration:
     name: Selected firmware updates
     description: Use only update.* IDs of devices safe to update unattended. A backup cannot restore firmware.
   restart_after_community:
-    name: Restart Core after a confirmed community update
-    description: Applies to every selected community item, including cards. Only within the maintenance window.
+    name: Restart Core once after community updates
+    description: Wait for the queue to finish, then restart once inside the window if needed. A Core upgrade can cover this restart.
   backup_age_hours:
     name: Maximum age of a successful automatic backup (hours)
     description: An older backup triggers a new request using your automatic backup settings.

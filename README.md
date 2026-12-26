@@ -15,6 +15,8 @@ Schedule Home Assistant Core, Supervisor, apps, OS and HACS or Marketplace updat
 
 The default policy waits **48 hours** after first seeing each offer, then starts updates one at a time from **03:00 to 05:00** local time. Each install waits for confirmation of the previous one. There is no nightly count limit. A backup no older than 24 hours is required.
 
+**One Core restart per batch.** The app waits for all eligible updates in the queue, then requests one restart for community updates if still needed. It detects when Core is running again and resumes automatically. [How restart detection works](update_window/DOCS.md#core-restarts).
+
 **Upgrading from 0.1.0?** Check saved options after upgrading. To use the new policy, apply the [default configuration](update_window/DOCS.md#default-configuration), preserving any custom sensor IDs, exclusions, firmware selections and recovery counter.
 
 This package requires the Home Assistant Core API, which grants the app administrator-level access through the Supervisor proxy. The control panel runs behind Home Assistant ingress with no port published to the host. The updater does not request the Docker socket, host mounts or a Supervisor manager role.

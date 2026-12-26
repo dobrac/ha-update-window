@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Install eligible community updates one at a time and request one Core restart at the end of the queue. A scheduled Core upgrade runs after the integrations and can cover the restart.
+- Detect a fresh, healthy Core startup and resume automatically, even if the restart disconnected the app. A pending restart from 0.3.x can recover without changing the manual recovery counter.
+- Show restart progress in the Web UI. If verification takes over ten minutes, the app keeps checking and asks you to check the Core logs.
+
 ## 0.3.2
 
 - Enable automatic acceptance of missing or revised Marketplace warnings by default for live installs. This applies to the app account, which other apps may share. Disable it in Configuration to require manual approval.

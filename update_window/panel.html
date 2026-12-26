@@ -92,7 +92,7 @@ function buttons(){
  el('review').disabled=el('skip').disabled=!!blocked;
  el('stop').disabled=posting||stopped;
  el('approve').disabled=posting||!state||!el('consent').checked;
- const canClear=(accepted===true||(accepted===false&&state?.auto_accept))&&state?.recoverable&&!state.preview&&!state.uncertain;
+ const canClear=(accepted===true||(accepted===false&&state?.auto_accept))&&state?.recoverable&&!state.preview&&!state.restarting;
  if(state?.pending_start!==recoveryId){el('verified').checked=false;recoveryId=state?.pending_start}
  el('recovery').hidden=!canClear;
  el('clear').disabled=!canClear||posting||state.busy||!el('verified').checked;
@@ -143,9 +143,12 @@ async function poll(){
   el('progress').hidden=el('stop').hidden=!run;
   if(run||state.pending||state.busy){
    plan=null;el('confirm').close();
-   el('progressTitle').textContent=run?run.confirmed+' of '+run.total+' confirmed':state.pending?'Waiting for confirmation':'Checking request…';
+   el('progressTitle').textContent=state.restarting?'Waiting for Home Assistant':run?run.confirmed+' of '+run.total+' confirmed':state.pending?'Waiting for confirmation':'Checking request…';
    if(run){el('progress').max=run.total;el('progress').value=run.confirmed}
-   el('detail').textContent=state.uncertain?'Verify Core restart and acknowledge in Configuration.':stopped?'Stop requested. Any active installation can finish.':state.pending?'Waiting for '+state.pending:run?.status||'Checking the queue…';
+   el('detail').textContent=state.restarting?
+     (state.restart_delayed?'Check Core logs and restart Core if needed. The queue will resume automatically.':'Checking for a fresh Core startup. The queue will resume automatically.'):
+     stopped?'Stop requested. Any active installation can finish.':state.pending?'Waiting for '+state.pending:run?.status||'Checking the queue…';
+   if(state.restart_due&&!state.restarting&&run?.remaining.length)el('detail').textContent+=' Core will restart once after the queue if needed.';
    if(state.issue)el('detail').textContent+=' · '+state.issue;
    render(run?.remaining||[]);el('note').textContent='Remaining updates in this run.';
   }else if(!before||before.run||before.pending||before.busy||before.last!==state.last){

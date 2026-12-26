@@ -72,12 +72,22 @@ acknowledge: 0
 
 ## Scheduling and backups
 
-- New installs can start from 03:00 until just before 05:00 in Home Assistant local time. An install can finish after the window closes. The oldest eligible offer goes first, with ties sorted by entity ID. OS goes last because a reboot may be needed. Each install must be confirmed before the next starts. There is no nightly count limit. A new version resets the delay.
+- New installs can start from 03:00 until just before 05:00 in Home Assistant local time. An install can finish after the window closes. Offers are ordered by age, then entity ID, with Core moved after eligible community updates. OS goes last because a reboot may be needed. Each install must be confirmed before the next starts. There is no nightly count limit. A new version resets the delay.
 - Configure automatic backups in **Settings → System → Backups**. Include Home Assistant and the apps you want to recover. Verify storage, retention and access to your emergency kit. The app checks the last successful timestamp and the backup manager's idle state. It cannot verify the backup contents or restorability.
 - If the last automatic backup is older than the limit or has never succeeded, the app requests one automatic backup per date at most. It waits for the success sensor before installing. A busy manager, missing sensor, invalid time or unavailable backup status blocks installation. Change both sensor IDs if you renamed them.
 - Independent update systems keep their own schedules. Review any overlapping app auto-updates and automations. This app does not change those settings or bypass Home Assistant restrictions. Review critical fixes manually if the delay would be too long.
-- Home Assistant updates can interrupt automations. A Core update can restart Core. OS updates may require a separate host reboot. The app does not explicitly reboot the host. By default each confirmed community update requests a Core restart inside the window when no other update or backup is detected. It applies to cards and themes as well. If the version appears outside the window or needs a restart to appear, check Settings and restart manually.
+- Home Assistant updates can interrupt automations. A Core update can restart Core. OS updates may require a separate host reboot. The app does not explicitly reboot the host.
 - A Home Assistant backup cannot roll back device firmware. Leave locks, alarms, network equipment, power controllers, battery devices requiring wake-up and any equipment where interruption is unsafe off the list. Keep selected devices powered throughout installation.
+
+## Core restarts
+
+With **Restart Core once after community updates** enabled, the app confirms each eligible HACS or Marketplace update, including cards and themes, before continuing. It requests a single Core restart when the queue drains. If a Core upgrade already loaded the changes, the app skips the extra restart. A busy backup or update delays the request. If the window closes first, the app retains the restart for the next eligible window.
+
+The app records the restart request before sending it. If the connection drops, the app checks again every ten seconds and never repeats the same request automatically. It waits for Core to report normal operation outside safe and recovery modes. It checks the [Uptime sensor](https://www.home-assistant.io/integrations/uptime/) when available. Otherwise, it infers a fresh startup when all live entity states have changed since the request, with at least five entities across three domains. This fallback is an estimate. A timeout alone cannot confirm a restart.
+
+**Upgrading with a pending restart from 0.3.x?** Leave the manual recovery counter unchanged. Once the installed version and fresh startup are verified, the app resumes any remaining approved updates within the active window. If the manual window expired, review the queue and use **Run now** to start a new one.
+
+If verification takes more than ten minutes after the request, check **Settings → System → Logs → Home Assistant Core**. Restart Core yourself if the restart never happened. The app keeps checking automatically. If detection remains inconclusive, enable the Uptime integration and verify Core has restarted with the new code.
 
 ## If an update stalls
 
@@ -85,6 +95,6 @@ The app records its target in persistent storage before sending the install requ
 
 1. Check the target in **Settings → System → Updates**. Wait for any active update to finish. Complete a required restart or reboot after checking the device or integration instructions.
 2. If the installed version now matches, the app clears the pause automatically in live mode. If an install failed, fix it manually or remove the ID from the selected list before allowing another attempt.
-3. Only after verifying the system is safe, increase **Manual recovery counter** by one and restart the app in live mode. This clears a remaining pause without confirming success. The same version on the same entity is never retried that day. If the log reports an uncertain Core restart, verify Core is healthy before acknowledging.
+3. Only after verifying the system is safe, increase **Manual recovery counter** by one and restart the app in live mode. This clears a remaining pause without confirming success. The same version on the same entity is never retried that day. This counter is for unresolved installations only.
 
 Stopping this app prevents new requests. An install already handed to Home Assistant can continue. There is no automatic rollback.

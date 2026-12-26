@@ -258,6 +258,11 @@ def plan(snap, opts, journal, *, skip_delay=False):
         reason = "backup timestamp unavailable or invalid"
     # A staged OS upgrade may wait for a manual reboot. Run it last.
     ready.sort(key=lambda item: (system.get(item[1]) == "OS", item[0], item[1]))
+    # Let the Core upgrade load all eligible community changes in one startup.
+    last_community = max((i for i, row in enumerate(ready) if row[2] == "community"), default=-1)
+    if last_community > 0:
+        prefix = ready[:last_community + 1]
+        ready[:last_community + 1] = sorted(prefix, key=lambda row: row[2] == "core")
     return ready, report, reason, age is not None and age <= opts["backup_age_hours"] * 3600
 
 
@@ -305,7 +310,7 @@ def targets(ready):
 
 
 def start_run(snap, opts, journal, command):
-    if journal.get("manual") or journal.get("pending") or opts["preview"] is not False:
+    if journal.get("manual") or journal.get("pending") or waiting_for_core(journal) or opts["preview"] is not False:
         LOG.warning("Manual request rejected while busy or in preview")
         return False
     if time.monotonic() >= command["expires"]:
@@ -327,44 +332,108 @@ def start_run(snap, opts, journal, command):
     return True
 
 
-def reconcile(snap, opts, journal, blocked):
+# Core exposes its lifecycle state in /api/config. The optional Uptime
+# integration gives its start time. Without it, use the oldest in-memory
+# state change across the entire instance as a conservative fallback.
+STARTUP_TEMPLATE = """{% set up = integration_entities('uptime') | select('match', '^sensor[.]') | list %}
+{% if up and has_value(up[0]) %}
+  {{ ['uptime', as_timestamp(states(up[0]), none)] | to_json }}
+{% else %}
+  {% set oldest = states | map(attribute='last_changed') | min %}
+  {{ ['states', as_timestamp(oldest, none) if oldest is defined else none,
+      states | count, states | map(attribute='domain') | unique | list | count] | to_json }}
+{% endif %}"""
+
+
+def core_ready(config):
+    return (config.get("state") == "RUNNING" and not config.get("safe_mode")
+            and not config.get("recovery_mode"))
+
+
+def core_restarted(after):
+    """Return None while Core isn't healthy enough to make a decision."""
+    config = request("config")
+    if not core_ready(config):
+        return None
+    source, timestamp, *counts = request("template", {"template": STARTUP_TEMPLATE})
+    if source not in ("uptime", "states") or type(timestamp) not in (int, float):
+        return None
+    if source == "states" and (len(counts) != 2 or counts[0] < 5 or counts[1] < 3):
+        return None
+    return timestamp > after
+
+
+def waiting_for_core(journal):
+    return "requested" in journal.get("restart", {}) or bool(
+        journal.get("pending", {}).get("restart_uncertain"))
+
+
+def restart_batch(snap, opts, journal, blocked):
+    """Durably record a single request. A dropped connection never replays it."""
+    restart = journal["restart"]
+    now = snap[0]
+    sent = "requested" in restart
+    if not sent and (blocked or not (manual_open(now, journal) or in_window(now, opts))):
+        return False
+    result = core_restarted(restart.get("requested", restart["since"]))
+    if result is True:
+        LOG.info("Core is running after the integration updates")
+        del journal["restart"]
+        return True
+    if sent:
+        if now.timestamp() - restart["requested"] >= 600 and not restart.get("warned"):
+            restart["warned"] = True
+            save(journal)
+            notify("Waiting for a fresh Core startup. Check Core logs and restart Core if needed. "
+                   "Update Window will resume automatically when it detects the restart.")
+        return False
+    if result is None:
+        LOG.warning("Waiting for Core health and startup information before restarting")
+        return False
+    restart["requested"] = now.timestamp()
+    save(journal)
+    LOG.info("Requesting one Core restart after the update queue")
+    try:
+        request("services/homeassistant/restart", {}, timeout=120)
+    except Exception as exc:
+        LOG.info("Restart response interrupted (%s). Checking Core startup automatically.",
+                 type(exc).__name__)
+    return False
+
+
+def reconcile(snap, opts, journal):
     pending = journal["pending"]
     entity = pending["entity"]
     attrs = snap[1].get(entity, {}).get("attributes", {})
     confirmed = (snap[1].get(entity, {}).get("state") in ("on", "off")
                  and attrs.get("installed_version") == pending["new"] and not busy(attrs))
     if confirmed or opts["acknowledge"] > pending["ack"]:
-        restart = (confirmed and pending["group"] == "community"
-                   and opts["restart_after_community"] and entity not in opts["excluded_entities"]
-                   and (manual_open(snap[0], journal) or in_window(snap[0], opts)))
-        if restart and blocked:
-            return
-        if pending.get("restart_uncertain") and opts["acknowledge"] <= pending["ack"]:
-            return
-        if restart and opts["acknowledge"] <= pending["ack"]:
-            pending["restart_uncertain"] = True
-            save(journal)
-            LOG.info("Requesting Core restart after %s", entity)
-            try:
-                request("services/homeassistant/restart", {}, timeout=120)
-            except Exception:
-                LOG.error("Check Core restart after %s and acknowledge before resuming", entity)
-                raise
+        if confirmed and pending["group"] == "community":
+            if pending.get("restart_uncertain"):
+                # 0.3.x persisted this before calling restart. Never send it twice.
+                journal["restart"] = dict(since=pending["start"], requested=pending["start"])
+            elif opts["restart_after_community"] and entity not in opts["excluded_entities"]:
+                journal["restart"] = dict(since=pending["start"])
+        if confirmed and pending["group"] == "core" and journal.get("restart"):
+            config = request("config")
+            if not core_ready(config) or config.get("version") != pending["new"]:
+                return
+            # This Core upgrade already loaded the preceding integration updates.
+            del journal["restart"]
         del journal["pending"]
         if run := journal.get("manual"):
             if not confirmed:
                 finish_run(journal, "Run stopped after manual acknowledgement.")
             else:
                 run["confirmed"] += 1
-                if not run["remaining"]:
+                if not run["remaining"] and not journal.get("restart"):
                     finish_run(journal, "Run complete.")
         save(journal)
         result = "reports the requested version" if confirmed else "was acknowledged manually"
         hint = ""
-        if restart and opts["acknowledge"] <= pending["ack"]:
-            hint = " Core restart requested."
-        elif confirmed and pending["group"] == "community":
-            hint = " Restart Core if required to load the new code."
+        if confirmed and pending["group"] == "community":
+            hint = (" Checking Core startup after the queue." if journal.get("restart")
+                    else " Restart Core if required to load the new code.")
         elif confirmed and pending["group"] == "system":
             hint = " Check Settings for any pending reboot."
         notify(f"{entity} {result} ({pending['new']}).{hint}")
@@ -428,12 +497,11 @@ def tick(opts, journal, previous_report=None, command=None):
     if run:
         ready = [row for row in ready if list(row[1:]) in run["remaining"]]
         report.append(f"Manual run: {run['confirmed']} of {run['total']} confirmed")
-    blocked = bool(reason)
-    if journal.get("pending"):
-        if journal["pending"].get("restart_uncertain"):
-            reason = "verify Core restart, then acknowledge " + journal["pending"]["entity"]
-        else:
-            reason = "awaiting confirmation for " + journal["pending"]["entity"]
+    blocker = reason
+    if waiting_for_core(journal):
+        reason = "waiting for Core to finish restarting"
+    elif journal.get("pending"):
+        reason = "awaiting confirmation for " + journal["pending"]["entity"]
     elif not fresh and not reason:
         report.append("Backup needed before installing")
     if reason:
@@ -445,15 +513,38 @@ def tick(opts, journal, previous_report=None, command=None):
                  "Preview" if opts["preview"] else "Live", opts["start_hour"], opts["window_hours"], "\n".join(report))
     if opts["preview"] is not False:
         return report
-    if journal.get("pending"):
-        reconcile(snap, opts, journal, blocked)
-        return report
-    if run and not reason and not ready:
-        # Keep the approved queue through a short period of unavailability after a restart.
+    processed = bool(journal.get("pending"))
+    if processed:
+        reconcile(snap, opts, journal)
+        if journal.get("pending"):
+            return report
+        run = journal.get("manual")
+    waiting = waiting_for_core(journal)
+    if journal.get("restart") and not waiting and not opts["restart_after_community"]:
+        del journal["restart"]
+        if run and not run["remaining"]:
+            finish_run(journal, "Run complete.")
+            run = None
+        save(journal)
+    if run and not ready and not waiting:
+        # Keep the reviewed queue through temporary unavailability.
         if any(snap[1].get(item[0], {}).get("state") in (None, "unknown", "unavailable")
                for item in run["remaining"]):
             run["status"] = "Waiting for update entities to return."
             return report
+    if journal.get("restart") and (waiting or not ready):
+        if run and not waiting:
+            run["status"] = blocker or "Checking whether Core needs a restart."
+        if not restart_batch(snap, opts, journal, blocker):
+            return report
+        if run and not run["remaining"]:
+            finish_run(journal, "Run complete.")
+        save(journal)
+        notify("Core restart verified. Update Window has resumed.")
+        return report
+    if processed:
+        return report
+    if run and not reason and not ready:
         finish_run(journal, "No approved versions remain eligible.")
         save(journal)
         return report
@@ -557,10 +648,13 @@ class Panel:
         pending = journal.get("pending", {})
         run = journal.get("manual")
         return dict(run=run, pending=pending.get("entity"), last=journal.get("last_run"),
-                    uncertain=bool(pending.get("restart_uncertain")), issue=pending.get("issue"),
+                    restarting=waiting_for_core(journal), restart_due=bool(journal.get("restart")),
+                    restart_delayed=bool(journal.get("restart", {}).get("warned")),
+                    issue=pending.get("issue"),
                     pending_start=pending.get("start"), recoverable=recoverable(pending),
                     target=pending.get("new"),
-                    busy=self.processing or not self.commands.empty(), token=self.csrf,
+                    busy=self.processing or not self.commands.empty() or waiting_for_core(journal),
+                    token=self.csrf,
                     preview=self.opts["preview"], auto_accept=auto_accept(self.opts),
                     delay=self.opts["delay_hours"],
                     hours=self.opts["window_hours"], restart=self.opts["restart_after_community"])
@@ -569,8 +663,8 @@ class Panel:
         snap = snapshot()
         journal = load_journal()
         ready, _, reason, fresh = plan(snap, self.opts, journal, skip_delay=skip)
-        if journal.get("manual") or journal.get("pending"):
-            reason = "An update or manual run is already active."
+        if journal.get("manual") or journal.get("pending") or waiting_for_core(journal):
+            reason = "An update, restart or manual run is already active."
         if not reason and not fresh and journal.get("backup_day", "") >= snap[0].date().isoformat():
             reason = "Check today's backup before starting another run."
         held = sum(bool(marketplace_hold(snap[1][entity], self.opts, journal, snap[0]))
@@ -597,7 +691,7 @@ class Panel:
             if body.get("action") == "clear_rejection":
                 state = self.status()
                 if (body.get("confirmed") is not True or state["preview"] or state["busy"]
-                        or not state["recoverable"] or state["uncertain"]
+                        or not state["recoverable"] or state["restarting"]
                         or state["pending_start"] != body.get("start")
                         or state["pending"] != body.get("entity")):
                     return False
@@ -616,7 +710,7 @@ class Panel:
                     return False
                 command["expires"] = expires
                 state = self.status()
-                if state["preview"] or state["run"] or state["pending"]:
+                if state["preview"] or state["run"] or state["pending"] or state["restarting"]:
                     return False
             try:
                 self.commands.put_nowait(command)
@@ -710,7 +804,10 @@ def main():
         try:
             previous = tick(opts, journal, previous, command)
         except Exception as exc:
-            LOG.error("Check failed: %s (%s)", type(exc).__name__, exc)
+            if waiting_for_core(journal):
+                LOG.info("Waiting for Core to return (%s)", type(exc).__name__)
+            else:
+                LOG.error("Check failed: %s (%s)", type(exc).__name__, exc)
             if command and not journal.get("manual"):
                 finish_run(journal, "Run could not start. Check the app log.")
         if before != json.dumps(journal):
@@ -720,7 +817,9 @@ def main():
         active = journal.get("pending") or (
             previous and "Outside maintenance window" not in previous
             and any("[eligible]" in line for line in previous))
-        interval = 10 if journal.get("manual") else (30 if active and not opts["preview"] else 300)
+        interval = 30 if active and not opts["preview"] else 300
+        if journal.get("manual") or (waiting_for_core(journal) and not opts["preview"]):
+            interval = 10
         try:
             command = panel.commands.get(timeout=interval)
             panel.processing = True

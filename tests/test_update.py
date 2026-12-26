@@ -40,6 +40,26 @@ class TestWindow(unittest.TestCase):
         self.snap = self.enterContext(patch.object(app, "snapshot", side_effect=self.snapshot))
         self.req = self.enterContext(patch.object(app, "request"))
 
+        self.boot = self.now - timedelta(days=1)
+        self.config = dict(state="RUNNING", safe_mode=False, recovery_mode=False, version="2026.12.2")
+        self.req.side_effect = self.api
+
+    def api(self, path, payload=None, timeout=30):
+        if path == "config":
+            return self.config
+        if path == "template":
+            return ["uptime", self.boot.timestamp()]
+
+    def restarts(self):
+        return sum(c.args[0] == "services/homeassistant/restart" for c in self.req.call_args_list)
+
+    def confirm(self, entity):
+        self.assertEqual(self.journal["pending"]["entity"], entity)
+        row = self.states[entity]
+        row["attributes"]["installed_version"] = row["attributes"]["latest_version"]
+        row["state"] = "off"
+        self.tick()
+
     def snapshot(self):
         return self.now, self.states, self.system, self.community, self.backup
 
@@ -170,18 +190,75 @@ class TestWindow(unittest.TestCase):
         self.tick()
         self.assertNotIn("pending", self.journal)
 
-    def test_community_restart_on_confirmation(self):
-        self.opts.update(community_entities=[HACS], core_policy="disabled", restart_after_community=True)
-        def installed(path, payload, timeout=30):
-            if path.endswith("/install"):
-                self.states[HACS]["attributes"]["installed_version"] = "2"
-        self.req.side_effect = installed
+    def test_scheduled_batch_restarts_once_after_every_confirmation(self):
+        self.opts.update(community_entities=["*"], core_policy="disabled", system_entities=[APP])
+        other = "update.z_custom"
+        self.community.add(other)
+        self.states[other] = update()
+        for entity in (HACS, APP, other):
+            self.tick()
+            self.assertEqual(self.restarts(), 0)
+            self.confirm(entity)
+            self.journal = app.load_journal()
+        self.assertEqual(self.restarts(), 1)
         self.tick()
+        self.assertTrue(app.waiting_for_core(self.journal))
+        self.now += timedelta(minutes=1)
+        self.boot = self.now
         self.tick()
-        self.assertEqual([c.args[0] for c in self.req.call_args_list],
-                         ["services/update/install", "services/homeassistant/restart",
-                          "services/persistent_notification/create"])
+        self.assertEqual(self.restarts(), 1)
+        self.assertNotIn("restart", app.load_journal())
 
+    def test_manual_batch_waits_for_restart_before_completion(self):
+        panel = self.panel()
+        self.opts.update(core_policy="disabled", system_entities=[])
+        other = "update.z_custom"
+        self.community.add(other)
+        self.states[other] = update()
+        app.tick(self.opts, self.journal, command=self.approved(panel))
+        self.confirm(HACS)
+        self.assertEqual(self.restarts(), 0)
+        self.assertTrue(panel.status()["restart_due"])
+        self.journal = app.load_journal()
+        self.tick()
+        self.confirm(other)
+        self.assertTrue(panel.status()["restarting"])
+        self.assertTrue(panel.status()["busy"])
+        self.assertIsNone(panel.status()["last"])
+        self.journal = app.load_journal()
+        self.now += timedelta(minutes=1)
+        self.boot = self.now
+        self.tick()
+        self.assertIn("2 of 2 confirmed", panel.status()["last"])
+        self.assertFalse(panel.status()["restarting"])
+        self.assertFalse(panel.status()["busy"])
+        self.assertEqual(self.restarts(), 1)
+
+    def test_core_upgrade_loads_all_integrations(self):
+        self.opts.update(community_entities=["*"])
+        other = "update.z_custom"
+        self.community.add(other)
+        self.states[other] = update()
+        for entity in (HACS, other):
+            self.tick()
+            self.confirm(entity)
+        self.tick()
+        self.config["version"] = "2026.12.1"
+        self.confirm(CORE)
+        self.assertIn("pending", self.journal)
+        self.config["version"] = "2026.12.2"
+        self.tick()
+        self.assertNotIn("pending", self.journal)
+        self.assertNotIn("restart", self.journal)
+        self.assertEqual(self.restarts(), 0)
+
+    def test_disable_restart(self):
+        self.opts.update(community_entities=["*"], core_policy="disabled", restart_after_community=False)
+        self.tick()
+        self.confirm(HACS)
+        self.tick()
+        self.assertEqual(self.restarts(), 0)
+        self.assertNotIn("restart", self.journal)
 
     def test_live_defaults(self):
         opts = yaml.safe_load(Path("update_window/config.yaml").read_text())["options"]
@@ -226,13 +303,37 @@ class TestWindow(unittest.TestCase):
         self.tick()
         self.assertNotIn("pending", self.journal)
 
-    def test_no_restart_after_cutoff(self):
+    def confirm_after_cutoff(self):
         self.opts.update(core_policy="disabled", community_entities=["*"])
         self.tick()
         self.now += timedelta(hours=2)
         self.states[HACS]["attributes"]["installed_version"] = "2"
         self.tick()
         self.assertNotIn("services/homeassistant/restart", [c.args[0] for c in self.req.call_args_list])
+
+    def test_no_restart_after_cutoff(self):
+        self.confirm_after_cutoff()
+        self.assertFalse(app.waiting_for_core(self.journal))
+
+    def test_deferred_restart_waits_for_next_window_and_idle_backup(self):
+        self.confirm_after_cutoff()
+        self.journal = app.load_journal()
+        self.now = self.now.replace(hour=3) + timedelta(days=1)
+        self.states[MANAGER]["state"] = "creating_backup"
+        self.tick()
+        self.assertEqual(self.restarts(), 0)
+        self.states[MANAGER]["state"] = "idle"
+        self.tick()
+        self.assertEqual(self.restarts(), 1)
+
+    def test_earlier_external_restart_avoids_second_restart(self):
+        self.opts.update(core_policy="disabled", community_entities=["*"])
+        self.tick()
+        self.now += timedelta(minutes=2)
+        self.boot = self.now
+        self.confirm(HACS)
+        self.assertEqual(self.restarts(), 0)
+        self.assertNotIn("restart", self.journal)
 
     def test_renamed_core_policy(self):
         self.system[APP] = "core"
@@ -248,23 +349,59 @@ class TestWindow(unittest.TestCase):
         self.tick()
         self.req.assert_not_called()
 
-    def test_uncertain_restart_blocks_next_install(self):
+    def test_lost_restart_response_auto_resumes_only_after_healthy_boot(self):
         self.opts.update(core_policy="disabled", community_entities=["*"])
         self.tick()
-        self.states[HACS]["attributes"]["installed_version"] = "2"
-        self.req.side_effect = TimeoutError()
-        with self.assertLogs(app.LOG, level="ERROR"), self.assertRaises(TimeoutError):
-            self.tick()
-        self.req.reset_mock(side_effect=True)
-        self.journal = json.loads((Path(self.tmp) / "journal.json").read_text())
+
+        def disconnect(path, payload=None, timeout=30):
+            if path.endswith("/restart"):
+                self.assertTrue(app.waiting_for_core(app.load_journal()))
+                raise TimeoutError()
+            return self.api(path, payload, timeout)
+
+        self.req.side_effect = disconnect
+        self.confirm(HACS)
+        self.journal = app.load_journal()
         self.opts["system_entities"] = ["*"]
+        self.now += timedelta(minutes=11)
         self.tick()
-        self.req.assert_not_called()
-        self.opts["acknowledge"] += 1
+        self.assertTrue(app.Panel(self.opts).status()["restart_delayed"])
+        self.boot = self.now
+        for unhealthy in (dict(state="STARTING"), dict(safe_mode=True), dict(recovery_mode=True)):
+            with patch.dict(self.config, unhealthy):
+                self.tick()
+                self.assertTrue(app.waiting_for_core(self.journal))
+                self.assertNotIn("pending", self.journal)
         self.tick()
-        self.assertNotIn("pending", self.journal)
+        self.assertNotIn("restart", self.journal)
         self.tick()
         self.assertEqual(self.journal["pending"]["entity"], APP)
+        self.assertEqual(self.restarts(), 1)
+
+    def test_legacy_restart_resumes_manual_queue_without_replay(self):
+        panel = self.panel()
+        self.opts.update(core_policy="disabled", system_entities=[APP])
+        app.tick(self.opts, self.journal, command=self.approved(panel))
+        self.journal["pending"]["restart_uncertain"] = True
+        app.save(self.journal)
+        self.journal = app.load_journal()
+        self.now += timedelta(minutes=2)
+        self.boot = self.now
+        self.confirm(HACS)
+        self.assertFalse(panel.status()["restarting"])
+        self.tick()
+        self.confirm(APP)
+        self.assertEqual(self.restarts(), 0)
+        self.assertIn("2 of 2 confirmed", panel.status()["last"])
+
+    def test_restart_evidence_without_uptime(self):
+        stamp = self.now.timestamp()
+        for evidence, expected in ((["states", stamp, 200, 6], False),
+                                   (["states", stamp + 1, 2, 1], None),
+                                   (["states", stamp + 1, 200, 6], True),
+                                   (["uptime", None], None)):
+            self.req.side_effect = [self.config, evidence]
+            self.assertIs(app.core_restarted(stamp), expected)
 
     def test_queue_drains_os_last(self):
         self.opts.update(system_entities=["*"], community_entities=["*"])
@@ -321,7 +458,7 @@ class TestWindow(unittest.TestCase):
         self.tick()
         calls = [c.args[0] for c in self.req.call_args_list]
         self.assertEqual(calls.count("services/update/install"), 4)
-        self.assertEqual(calls.count("services/homeassistant/restart"), 1)
+        self.assertEqual(calls.count("services/homeassistant/restart"), 0)
         self.assertEqual(calls.count("services/backup/create_automatic"), 1)
 
     def test_manual_preview_does_not_install(self):
