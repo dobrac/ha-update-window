@@ -85,7 +85,7 @@ progress{display:block;width:100%;margin:8px 0 0;height:12px;accent-color:var(--
 <h2>Start the full update run?</h2>
 <p id="summary"></p>
 <p id="warning">This installs real updates and may restart Home Assistant. Automations may be interrupted.</p>
-<div class="actions"><button id="cancel">Cancel</button><button id="install" class="primary">Start updates</button></div>
+<div class="actions"><button id="cancel">Cancel</button><button id="startUpdates" class="primary">Start updates</button></div>
 </dialog>
 <script>
 'use strict';
@@ -235,7 +235,7 @@ el('run').onclick=()=>{
  el('confirm').showModal();
 };
 el('cancel').onclick=()=>el('confirm').close();
-el('install').onclick=()=>{el('confirm').close();if(plan?.offer)send('run')};
+el('startUpdates').onclick=()=>{el('confirm').close();if(plan?.offer)send('run')};
 el('stop').onclick=()=>send('stop');
 buttons();poll();setInterval(poll,4000);
 </script>

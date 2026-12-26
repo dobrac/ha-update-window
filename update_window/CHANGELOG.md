@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2
+
+- Fix the unresponsive **Start updates** button in 0.4.1. The confirmation button and progress display now have distinct IDs.
+- Add a check for duplicate IDs and a browser test that taps the visible button with two reviewed updates.
+
 ## 0.4.1
 
 - Show the percentage of confirmed updates alongside the count for manual and scheduled queues.
