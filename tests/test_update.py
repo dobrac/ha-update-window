@@ -1,0 +1,204 @@
+import json
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch, Mock
+
+import yaml
+from update_window import updater as app
+
+CORE = "update.home_assistant_core_update"
+HACS = "update.custom"
+OS = "update.home_assistant_operating_system_update"
+FW = "update.bulb"
+APP = "update.mosquitto_broker_update"
+STAMP = "sensor.backup_last_successful_automatic_backup"
+MANAGER = "sensor.backup_backup_manager_state"
+
+
+def update(old="1", new="2", **extra):
+    return {"state": "on", "attributes": dict(installed_version=old, latest_version=new,
+            supported_features=1, in_progress=False, **extra)}
+
+
+class TestWindow(unittest.TestCase):
+    def setUp(self):
+        self.opts = yaml.safe_load(Path("update_window/config.yaml").read_text())["options"]
+        self.opts.update(delay_hours=0, preview=False)
+        self.now = datetime.fromisoformat("2026-12-26T03:01:00+01:00")
+        self.states = {CORE: update("2026.12.1", "2026.12.2"), HACS: update(),
+                       FW: update(device_class="firmware"), OS: update(), APP: update(),
+                       STAMP: {"state": self.now.isoformat()}, MANAGER: {"state": "idle"}}
+        self.system = {CORE, APP, OS}
+        self.community = {HACS}
+        self.backup = {STAMP, MANAGER}
+        self.journal = {}
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(app, "DATA", Path(self.tmp)))
+        self.snap = self.enterContext(patch.object(app, "snapshot", side_effect=self.snapshot))
+        self.req = self.enterContext(patch.object(app, "request"))
+
+    def snapshot(self):
+        return self.now, self.states, self.system, self.community, self.backup
+
+    def tick(self):
+        return app.tick(self.opts, self.journal)
+
+    def test_preview_default(self):
+        self.opts = yaml.safe_load(Path("update_window/config.yaml").read_text())["options"]
+        self.assertTrue(self.opts["preview"])
+        self.opts["delay_hours"] = 0
+        self.assertIn("eligible", str(self.tick()))
+        self.req.assert_not_called()
+
+    def test_core_policy(self):
+        for v in ("2026.12.1", "2027.1.0", "2026.12.3b0", "2026.12.0", "bad"):
+            self.assertFalse(app.core_allowed("2026.12.1", v, "patch"))
+        self.assertTrue(app.core_allowed("2026.12.1", "2027.1.0", "stable"))
+        self.assertFalse(app.core_allowed("2026.12.1", "2026.12.2", "disabled"))
+
+    def test_core_pinning(self):
+        self.states[CORE]["attributes"]["supported_features"] = 3
+        self.tick()
+        self.req.assert_called_once_with("services/update/install", {"entity_id": CORE,
+                                          "version": "2026.12.2"}, timeout=7200)
+
+    def test_one_per_date(self):
+        self.opts["system_entities"] = [APP]
+        self.tick()
+        self.states[CORE]["attributes"]["installed_version"] = "2026.12.2"
+        self.tick()
+        self.assertNotIn("pending", self.journal)
+        self.tick()
+        self.assertEqual(sum(c.args[0].endswith("install") for c in self.req.call_args_list), 1)
+
+    def test_selection(self):
+        self.opts["core_policy"] = "disabled"
+        for entity, group in [(OS, "system"), (APP, "system"), (HACS, "community"),
+                              (FW, "firmware")]:
+            for choice in app.GROUPS:
+                opts = dict(self.opts, **{choice + "_entities": [entity]})
+                ready = app.plan(self.snapshot(), opts, {})[0]
+                self.assertEqual([x[1] for x in ready], [entity] if choice == group else [])
+
+    def test_no_wildcards_or_duplicates(self):
+        for bad in [["update.*"], [CORE], ["all"], [FW, FW], ["light.lamp"]]:
+            with self.assertRaises(ValueError):
+                app.validate(dict(self.opts, firmware_entities=bad))
+
+    def test_skip_and_unavailable(self):
+        for status in ("off", "unknown", "unavailable"):
+            self.states[CORE]["state"] = status
+            self.tick()
+        self.states[CORE]["state"] = "on"
+        self.states[CORE]["attributes"]["skipped_version"] = "2026.12.2"
+        self.tick()
+        del self.states[CORE]["attributes"]["skipped_version"]
+        self.states[CORE]["attributes"]["supported_features"] = 0
+        self.tick()
+        self.req.assert_not_called()
+
+    def test_busy_zero_percent(self):
+        self.states[FW]["attributes"]["in_progress"] = 0
+        self.tick()
+        self.req.assert_not_called()
+
+    def test_outside_window(self):
+        self.now += timedelta(hours=1)
+        self.tick()
+        self.req.assert_not_called()
+
+    def test_delay_tracks_version(self):
+        self.opts["delay_hours"] = 48
+        self.tick()
+        self.now += timedelta(days=2)
+        self.states[CORE]["attributes"]["latest_version"] = "2026.12.3"
+        self.tick()
+        self.req.assert_not_called()
+        self.now += timedelta(days=2)
+        self.states[STAMP]["state"] = self.now.isoformat()
+        self.tick()
+        self.assertEqual(self.journal["pending"]["new"], "2026.12.3")
+
+    def test_backup_before_install(self):
+        self.states[STAMP]["state"] = (self.now - timedelta(days=2)).isoformat()
+        self.tick()
+        self.tick()
+        self.assertEqual([c.args[0] for c in self.req.call_args_list],
+                         ["services/persistent_notification/create", "services/backup/create_automatic"])
+        self.states[STAMP]["state"] = self.now.isoformat()
+        self.tick()
+        self.assertEqual(self.req.call_args.args[0], "services/update/install")
+
+    def test_backup_not_ready(self):
+        for stamp in ("unavailable", "bad", (self.now + timedelta(hours=1)).isoformat()):
+            self.states[STAMP]["state"] = stamp
+            self.tick()
+        self.states[STAMP]["state"] = self.now.isoformat()
+        self.states[MANAGER]["state"] = "create_backup"
+        self.tick()
+        self.states[MANAGER]["state"] = "idle"
+        self.backup.clear()
+        self.tick()
+        self.req.assert_not_called()
+
+    def test_changed_during_preflight(self):
+        second = dict(self.states, **{CORE: update("2026.12.1", "2026.12.3")})
+        self.snap.side_effect = [self.snapshot(), (self.now, second, self.system,
+                                                    self.community, self.backup)]
+        self.tick()
+        self.req.assert_not_called()
+
+    def test_uncertain_install_persists(self):
+        self.req.side_effect = [TimeoutError(), None]
+        with self.assertRaises(TimeoutError):
+            self.tick()
+        self.journal = json.loads((Path(self.tmp) / "journal.json").read_text())
+        self.req.reset_mock(side_effect=True)
+        self.now += timedelta(days=1)
+        self.tick()
+        self.tick()
+        self.assertIn("pending", self.journal)
+        self.assertEqual(self.req.call_count, 1)
+        self.assertTrue(self.req.call_args.args[0].endswith("/create"))
+        self.opts["acknowledge"] = 1
+        self.tick()
+        self.assertNotIn("pending", self.journal)
+
+    def test_community_restart_opt_in(self):
+        self.opts.update(community_entities=[HACS], core_policy="disabled", restart_after_community=True)
+        def installed(path, payload, timeout):
+            if path.endswith("/install"):
+                self.states[HACS]["attributes"]["installed_version"] = "2"
+        self.req.side_effect = installed
+        self.tick()
+        self.assertEqual([c.args[0] for c in self.req.call_args_list],
+                         ["services/update/install", "services/homeassistant/restart"])
+
+
+class TestProxy(unittest.TestCase):
+    def test_snapshot_proxy(self):
+        rows = [{"entity_id": "update.x", "state": "on"}, {"entity_id": "person.x"}]
+        template = ["2026-12-26T03:15:00+01:00", [], ["update.hacs_item"], ["update.x"], []]
+        with patch.dict(os.environ, SUPERVISOR_TOKEN="test"), patch.object(app, "HTTPConnection") as ctor:
+            conn = ctor.return_value
+            conn.getresponse.side_effect = [Mock(status=200, read=Mock(return_value=json.dumps(v)))
+                                            for v in [rows, template]]
+            now, states, _, community, _ = app.snapshot()
+            self.assertEqual(now.hour, 3)
+            self.assertEqual(list(states), ["update.x"])
+            self.assertEqual(community, {"update.hacs_item", "update.x"})
+            self.assertEqual(conn.request.call_args.args[3]["Authorization"], "Bearer test")
+            self.assertEqual(conn.request.call_args.args[:2], ("POST", "/core/api/template"))
+
+    def test_http_failure(self):
+        with patch.dict(os.environ, SUPERVISOR_TOKEN="test"), patch.object(app, "HTTPConnection") as ctor:
+            ctor.return_value.getresponse.return_value.status = 403
+            with self.assertRaises(RuntimeError):
+                app.request("states")
+
+
+if __name__ == "__main__":
+    unittest.main()
