@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- Enable all installable updates in the Other group by default for scheduled and manual runs. This also applies when upgrading and may include cameras, NAS packages and automation blueprints.
+- Configure `other_entities` with `["*"]`, a list of update IDs or `[]`. Global exclusions, the release delay, backup checks and version confirmation still apply.
+- Keep the separate firmware selection and Core policies. Skip Supervisor entities with missing identifiers.
+
 ## 0.4.2
 
 - Fix the unresponsive **Start updates** button in 0.4.1. The confirmation button and progress display now have distinct IDs.

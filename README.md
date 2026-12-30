@@ -1,6 +1,6 @@
 # Update Window for Home Assistant OS
 
-Schedule Home Assistant Core, Supervisor, apps, OS and HACS or Marketplace updates. Device firmware is opt-in.
+Schedule Home Assistant Core, Supervisor, apps, OS, HACS, Marketplace and other installable updates.
 
 [![Add this repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fdobrac%2Fha-update-window)
 
@@ -14,6 +14,8 @@ Schedule Home Assistant Core, Supervisor, apps, OS and HACS or Marketplace updat
 4. Open **Log** to see your update entities. Follow the [configuration and recovery guide](update_window/DOCS.md) to select them and verify your backups.
 
 The default policy waits **48 hours** after first seeing each offer, then starts updates one at a time from **03:00 to 05:00** local time. Each install waits for confirmation of the previous one. There is no nightly count limit. A backup no older than 24 hours is required.
+
+**New in 0.5.0** — The [Other group](update_window/DOCS.md#automatic-updates) now includes all remaining installable updates by default, even on upgrades. This can include camera software, automation blueprints and NAS packages. Entities labeled as firmware still require explicit selection. Review your exclusions before starting.
 
 **Live progress.** Open the Web UI to see the percentage of updates confirmed and the current installation percentage when available. [Reading progress](update_window/DOCS.md#reading-progress).
 

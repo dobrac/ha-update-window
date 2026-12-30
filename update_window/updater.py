@@ -20,20 +20,29 @@ TEMPLATE = """{% set ns = namespace(system=[]) %}
 {% for entity in integration_entities('hassio') if entity.startswith('update.') %}
   {% for domain, slug in device_attr(entity, 'identifiers') or [] if domain == 'hassio' %}
     {% set ns.system = ns.system + [[entity, slug]] %}
+  {% else %}
+    {% set ns.system = ns.system + [[entity, '']] %}
   {% endfor %}
 {% endfor %}
 {{ [now().isoformat(), ns.system,
 integration_entities('hacs') | list, integration_entities('marketplace') | list,
 integration_entities('backup') | list] | to_json }}"""
-GROUPS = ("system", "community", "firmware")
+GROUPS = ("system", "community", "firmware", "other")
 INSTALL = 1  # UpdateEntityFeature.INSTALL
 SPECIFIC_VERSION = 2
+
+
+def selection(opts, group):
+    # Existing saved options may predate the Other group.
+    if group == "other":
+        return opts.get("other_entities", ["*"])
+    return opts[group + "_entities"]
 
 
 def validate(opts):
     ids = [opts["core_entity"]]
     for group in GROUPS:
-        items = opts[group + "_entities"]
+        items = selection(opts, group)
         if not isinstance(items, list):
             raise ValueError(f"{group} must be a list")
         if group != "firmware" and items == ["*"]:
@@ -43,7 +52,7 @@ def validate(opts):
     if not isinstance(excluded, list) or not all(re.fullmatch(r"update\.[a-z0-9_]+", x) for x in excluded):
         raise ValueError("Exclusions must be exact update entity IDs")
     if len(set(ids)) != len(ids) or not all(re.fullmatch(r"update\.[a-z0-9_]+", x) for x in ids):
-        raise ValueError("Use unique update IDs. Only system and community accept a single *")
+        raise ValueError("Use unique update IDs. System, community and other accept a single *")
     for option in ("backup_sensor", "manager_sensor"):
         if not re.fullmatch(r"sensor\.[a-z0-9_]+", opts[option]):
             raise ValueError("Expected a sensor.* ID")
@@ -150,13 +159,18 @@ def core_allowed(old, new, policy):
 def classify(entity, attrs, system, community, opts):
     if entity in system:
         slug = system[entity]
+        if not slug:
+            return "unresolved"
         if slug.endswith("_update_window") or slug == "update_window":
             return "self"
         if slug == "core":
             return "core"
         if entity == opts["core_entity"]:
-            return "other"  # Misconfigured Core ID
+            return "unresolved"  # Misconfigured Core ID
         return "system"
+    # Missing Supervisor metadata must never turn Core or this app into Other.
+    if entity in (opts["core_entity"], "update.home_assistant_core_update", "update.update_window_update"):
+        return "unresolved"
     if attrs.get("device_class") == "firmware":
         return "firmware"
     if entity in community:
@@ -200,9 +214,8 @@ def plan(snap, opts, journal, *, skip_delay=False):
         a = row.get("attributes", {})
         group = classify(entity, a, system, community, opts)
         old, new = a.get("installed_version"), a.get("latest_version")
-        choices = opts.get(group + "_entities", [])
-        selected = group == "core" or entity in choices or (
-            group in ("system", "community") and choices == ["*"])
+        choices = selection(opts, group) if group in GROUPS else []
+        selected = group == "core" or entity in choices or choices == ["*"]
         status = row.get("state", "missing")
         if busy(a):
             status, blocked = "in progress", True
@@ -211,9 +224,11 @@ def plan(snap, opts, journal, *, skip_delay=False):
                 status = "excluded"
             elif group == "self":
                 status = "managed separately by Supervisor"
+            elif group == "unresolved":
+                status = "check Supervisor identifiers and configured Core ID"
             elif not selected:
                 status = "not selected or wrong group"
-            elif not (a.get("supported_features", 0) & INSTALL):
+            elif not ((a.get("supported_features") or 0) & INSTALL):
                 status = "no install action"
             elif not old or not new or old == new or a.get("skipped_version") == new:
                 status = "unknown, unchanged or skipped version"

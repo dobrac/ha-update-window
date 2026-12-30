@@ -1,8 +1,8 @@
 name: Update Window
-version: "0.4.2"
+version: "0.5.0"
 slug: update_window
 url: https://github.com/dobrac/ha-update-window
-description: Schedule selected system, community and firmware updates after a backup.
+description: Schedule Home Assistant, app, integration and device updates after a backup.
 arch: [amd64, aarch64]
 startup: application
 boot: auto
@@ -20,6 +20,7 @@ options:
   core_policy: stable
   system_entities: ["*"]
   community_entities: ["*"]
+  other_entities: ["*"]
   auto_accept_marketplace_warning: true
   excluded_entities: []
   firmware_entities: []
@@ -37,6 +38,7 @@ schema:
   core_policy: list(disabled|patch|stable)
   system_entities: [str]
   community_entities: [str]
+  other_entities: [str]
   auto_accept_marketplace_warning: bool
   excluded_entities: [str]
   firmware_entities: [str]

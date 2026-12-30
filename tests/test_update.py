@@ -113,6 +113,90 @@ class TestWindow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 app.validate(dict(self.opts, firmware_entities=bad))
 
+    def test_other_default_handles_build_strings_and_opaque_versions(self):
+        self.opts.update(core_policy="disabled", delay_hours=48)
+        self.assertEqual(self.opts["other_entities"], ["*"])
+        self.states["update.automation"] = update("a12b345c", "beef1245")
+        self.states["update.camera"] = update("1.2 Build 44", "1.3 Build 61")
+        self.tick()
+        self.req.assert_not_called()
+        self.now += timedelta(hours=48)
+        self.states[STAMP]["state"] = self.now.isoformat()
+        for entity in ("update.automation", "update.camera"):
+            self.tick()
+            self.assertEqual(self.journal["pending"]["group"], "other")
+            self.req.assert_called_with("services/update/install", {"entity_id": entity}, timeout=7200)
+            self.confirm(entity)
+        self.assertEqual(self.restarts(), 0)
+
+    def test_other_upgrade_and_selection(self):
+        self.opts.update(core_policy="disabled", firmware_entities=[])
+        self.opts.pop("other_entities", None)
+        self.states["update.camera"] = update()
+        self.states["update.package"] = update()
+        def selected():
+            return [row[1] for row in app.plan(self.snapshot(), self.opts, {})[0]]
+        self.assertEqual(selected(), ["update.camera", "update.package"])
+        self.opts["other_entities"] = []
+        self.assertEqual(selected(), [])
+        self.opts["other_entities"] = ["update.package"]
+        self.assertEqual(selected(), ["update.package"])
+        self.opts["excluded_entities"] = ["update.package"]
+        self.assertEqual(selected(), [])
+        self.opts["other_entities"] = ["*"]
+        self.assertEqual(selected(), ["update.camera"])
+
+    def test_other_respects_provider_and_backup_checks(self):
+        self.opts.update(core_policy="disabled", firmware_entities=[], other_entities=["*"])
+        self.states["update.package"] = update(skipped_version="2")
+        self.states["update.read_only"] = update()
+        self.states["update.read_only"]["attributes"]["supported_features"] = 0
+        self.states["update.unknown"] = update(old=None)
+        self.states["update.offline"] = dict(update(), state="unavailable")
+        self.tick()
+        self.req.assert_not_called()
+        self.states["update.camera"] = update()
+        self.states[MANAGER]["state"] = "creating_backup"
+        self.tick()
+        self.req.assert_not_called()
+        self.states[MANAGER]["state"] = "idle"
+        self.tick()
+        self.assertEqual(self.journal["pending"]["entity"], "update.camera")
+
+    def test_other_manual_run_only_installs_reviewed_entities(self):
+        panel = self.panel()
+        self.opts.update(core_policy="disabled", system_entities=[], community_entities=[],
+                         firmware_entities=[], other_entities=["*"])
+        self.states["update.camera"] = update()
+        self.assertFalse(panel.review(False)["targets"])
+        cmd = self.approved(panel)
+        self.assertEqual(cmd["targets"], [["update.camera", "other", "1", "2"]])
+        app.tick(self.opts, self.journal, command=cmd)
+        self.states["update.package"] = update()
+        self.confirm("update.camera")
+        self.tick()
+        self.assertEqual(sum(c.args[0].endswith("/install") for c in self.req.call_args_list), 1)
+        self.assertIn("1 of 1 confirmed", self.journal["last_run"])
+
+    def test_other_does_not_bypass_known_groups(self):
+        self.opts.update(core_policy="disabled", firmware_entities=[], other_entities=["*"])
+        self.states["update.renamed"] = update()
+        self.system["update.renamed"] = "abc123_update_window"
+        self.states["update.unresolved"] = update()
+        self.system["update.unresolved"] = ""
+        for slug in ("core", "different_slug", None):
+            if slug is None:
+                del self.system[CORE]
+            else:
+                self.system[CORE] = slug
+            self.assertFalse(app.plan(self.snapshot(), self.opts, {})[0])
+
+    def test_other_rejects_mixed_wildcard_and_invalid_ids(self):
+        for bad in (["*", "update.app"], ["update.*"], [CORE], ["sensor.lamp"],
+                    ["update.app", "update.app"], "*"):
+            with self.assertRaises(ValueError):
+                app.validate(dict(self.opts, other_entities=bad))
+
     def test_skip_and_unavailable(self):
         for status in ("off", "unknown", "unavailable"):
             self.states[CORE]["state"] = status

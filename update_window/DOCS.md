@@ -49,9 +49,13 @@ Open **Update Window → Open Web UI** during a manual or scheduled run. The pan
 | System | All apps, OS and Supervisor. Update Window cannot update itself. Update it through the app store. |
 | Community | HACS and Marketplace repositories with numeric release tags such as 2.4.0 or v1.3. Pre-release suffixes and unrecognized tags are skipped. Disable pre-releases in each repository, since a plain numeric tag alone cannot prove release status. |
 | Firmware | Only explicitly listed device firmware update IDs. |
-| Other | Ignored. |
+| Other | All remaining installable update entities. These may include automation blueprints, camera updates, NAS packages and other device software. |
 
-For system and community, a single `"*"` selects all eligible entities, an empty list disables that group, and a list of IDs selects only those IDs. New entities join wildcard groups automatically. Add exact IDs such as `update.mosquitto_broker_update` to `excluded_entities` to keep them out of every group. Firmware has no wildcard option.
+For system, community and other updates, a single `"*"` selects all eligible entities, an empty list disables that group, and a list of IDs selects only those IDs. New entities join wildcard groups automatically. Add exact IDs such as `update.mosquitto_broker_update` to `excluded_entities` to keep them out of every group. Firmware has no wildcard option.
+
+**Upgrading to 0.5.0** enables Other updates by default, including for saved configurations without an `other_entities` setting. Check **Web UI → Test run** to review them. Select **Skip the waiting period** for the test to see new offers immediately. The normal delay starts when the app first records each eligible version.
+
+The Firmware setting applies to entities Home Assistant labels as firmware. Some integrations expose device updates under Other, even when they change firmware. Use `excluded_entities` for devices that should never update unattended, or set `other_entities: []` to disable the group. Other accepts provider version formats such as build strings and commit IDs. It doesn't request a Core restart on its own.
 
 Only enabled update entities with an install action are eligible. Skipped and unavailable versions are ignored. Providers that only support installing the latest version could change their offer between final verification and installation. System updates follow the configured release channels and can include breaking changes.
 
@@ -68,6 +72,7 @@ core_entity: update.home_assistant_core_update
 core_policy: stable
 system_entities: ["*"]
 community_entities: ["*"]
+other_entities: ["*"]
 auto_accept_marketplace_warning: true
 excluded_entities: []
 firmware_entities: []
