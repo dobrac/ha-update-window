@@ -8,8 +8,9 @@ import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Empty, Full, Queue
 from threading import Lock, Thread
-from datetime import datetime, timedelta
-from http.client import HTTPConnection
+from datetime import datetime, timedelta, timezone
+from http.client import HTTPConnection, HTTPException
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from pathlib import Path
 
 from websockets.sync.client import connect
@@ -58,6 +59,8 @@ def validate(opts):
             raise ValueError("Expected a sensor.* ID")
     if opts["core_policy"] not in ("patch", "stable", "disabled"):
         raise ValueError("Invalid Core policy")
+    if opts.get("unknown_release", "observe") not in ("observe", "hold", "immediate"):
+        raise ValueError("Invalid unknown release policy")
     return ids
 
 
@@ -204,9 +207,92 @@ def marketplace_hold(row, opts, journal, now):
     return ""
 
 
+# The release time belongs to the offered version, never to the entity state.
+REPOS = {"core": "home-assistant/core", "OS": "home-assistant/operating-system",
+         "supervisor": "home-assistant/supervisor"}
+RELEASE_URL = re.compile(
+    r"https://github[.]com/([a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)/releases/tag/"
+    r"([a-zA-Z0-9][a-zA-Z0-9_.+-]*)/?(?:[?#].*)?")
+_release_cache = {}
+_release_lock = Lock()
+
+
+def publication_time(value):
+    """Only trust absolute timestamps, never a date or an ambiguous local time."""
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo and dt.year >= 1970:
+            return dt.timestamp()
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def github_release(slug, attrs):
+    version = str(attrs["latest_version"])
+    if slug in REPOS:
+        if re.fullmatch(r"[0-9]+(?:[.][0-9]+)+", version):
+            return REPOS[slug], version
+        return None
+    match = RELEASE_URL.fullmatch(str(attrs.get("release_url")))
+    if match and match[2].removeprefix("v") == version.removeprefix("v"):
+        return match.groups()
+    return None
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def github_published(repo, tag, deadline):
+    """Read public metadata without following redirects or sending HA credentials."""
+    key = repo, tag
+    with _release_lock:
+        now = time.monotonic()
+        expires, stamp = _release_cache.get(key, (0, None))
+        if now < expires:
+            return stamp
+        if now >= deadline:
+            return None
+        # Reserve the lookup across concurrent panel reviews and scheduler ticks.
+        _release_cache[key] = (now + 1800, None)
+    req = Request(f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
+                  headers={"User-Agent": "HA-Update-Window", "Accept": "application/vnd.github+json"})
+    try:
+        with build_opener(NoRedirect()).open(req, timeout=4) as response:
+            release = json.loads(response.read(2_000_000))
+        if not isinstance(release, dict) or release.get("draft") or release.get("tag_name") != tag:
+            return None
+        stamp = publication_time(release.get("published_at"))
+        if stamp is not None:
+            with _release_lock:
+                _release_cache[key] = (now + 86400, stamp)
+        return stamp
+    except (OSError, HTTPException, ValueError):
+        return None
+
+
+def release_clock(attrs, slug, first, now, lookup_deadline):
+    for field in ("latest_version_published_at", "release_datetime", "release_date", "published_at"):
+        stamp = publication_time(attrs.get(field))
+        if stamp is not None:
+            return stamp, field
+    if first.get("published") is not None:
+        return first["published"], first["source"]
+    if lookup_deadline and (key := github_release(slug, attrs)):
+        stamp = github_published(*key, lookup_deadline)
+        if stamp is not None:
+            return stamp, "GitHub"
+    return min(first.get("since", now), now), "observation"
+
+
 def plan(snap, opts, journal, *, skip_delay=False):
     now, states, system, community, backup = snap
     previous = journal.get("seen", {})
+    deadline = time.monotonic() + 4 if opts["delay_hours"] and not skip_delay else None
     seen, ready, report = {}, [], []
     blocked = False
     for entity in sorted(set(validate(opts)) | {x for x in states if x.startswith("update.")}):
@@ -241,18 +327,30 @@ def plan(snap, opts, journal, *, skip_delay=False):
             else:
                 target = [group, old, new]
                 first = previous.get(entity, {})
-                since = first["since"] if first.get("target") == target else now.timestamp()
-                since = min(since, now.timestamp())
-                seen[entity] = {"target": target, "since": since}
+                if first.get("target") != target:
+                    first = {}
+                since, source = release_clock(a, system.get(entity), first, now.timestamp(), deadline)
                 due = since + opts["delay_hours"] * 3600
+                if source == "observation" and opts["delay_hours"]:
+                    policy = opts.get("unknown_release", "observe")
+                    if policy == "hold":
+                        due = None
+                    elif policy == "immediate":
+                        due = since
+                seen[entity] = dict(target=target, since=since, source=source, due=due,
+                                    published=since if source != "observation" else None)
                 if hold := marketplace_hold(row, opts, journal, now):
                     status = hold
-                elif skip_delay or now.timestamp() >= due:
+                elif skip_delay or (due is not None and now.timestamp() >= due):
                     ready.append((since, entity, group, old, new))
                     status = "eligible"
                 else:
-                    status = "waiting for delay"
-        report.append(f"{group} {entity} {old} -> {new} [{status}]")
+                    status = "waiting for release timestamp" if due is None else "waiting for delay"
+        detail = ""
+        if entity in seen and deadline and seen[entity]["due"] is not None:
+            until = datetime.fromtimestamp(seen[entity]["due"], timezone.utc)
+            detail = f" delay ends {until.isoformat()} ({seen[entity]['source']})"
+        report.append(f"{group} {entity} {old} -> {new} [{status}]{detail}")
     journal["seen"] = seen
     reason = "another update is running" if blocked else ""
     manager, last = opts["manager_sensor"], opts["backup_sensor"]
@@ -761,7 +859,12 @@ class Panel:
                     self.offers.pop(next(iter(self.offers)))
                 offer = secrets.token_urlsafe(24)
                 self.offers[offer] = (now + 300, dict(skip=skip, targets=targets(ready)))
-        return dict(targets=targets(ready), reason=reason, fresh=fresh, delayed=delayed,
+        timing = []
+        if not skip and self.opts["delay_hours"]:
+            for entity, item in journal["seen"].items():
+                timing.append(dict(entity=entity, version=item["target"][2],
+                                   published=item["published"], due=item["due"]))
+        return dict(targets=targets(ready), reason=reason, fresh=fresh, delayed=delayed, timing=timing,
                     held=held, needs_approval=needs_approval, offer=offer)
 
     def submit(self, body):

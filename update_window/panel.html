@@ -78,6 +78,7 @@ progress{display:block;width:100%;margin:8px 0 0;height:12px;accent-color:var(--
 <div class="row"><h2>Update queue</h2><span class="badge" id="count">…</span></div>
 <p id="note">Reading Home Assistant…</p>
 <ol id="items"></ol>
+<details id="timing" hidden><summary>Release dates and delay deadlines</summary><ol id="dates"></ol></details>
 </section>
 <p id="last" aria-live="polite"></p>
 </main>
@@ -109,7 +110,20 @@ function buttons(){
  el('clear').disabled=!canClear||posting||state.busy||!el('verified').checked;
  if(canClear)el('rejected').textContent=state.pending+' → '+state.target+' has not been confirmed.';
 }
+function showDates(items){
+ el('timing').hidden=!items.length;
+ el('dates').replaceChildren();
+ const date=stamp=>new Date(stamp*1000).toLocaleString();
+ for(const item of items){
+  const li=document.createElement('li'), detail=document.createElement('small');
+  li.textContent=item.entity+' · '+item.version;
+  detail.textContent=(item.published==null?'Release time unavailable':'Released '+date(item.published))+
+    (item.due==null?' · On hold':' · Delay ends '+date(item.due));
+  li.append(detail);el('dates').append(li);
+ }
+}
 function render(items){
+ showDates([]);
  el('count').textContent=String(items.length);
  el('items').replaceChildren();
  for(const [entity,group,old,newV] of items){
@@ -126,11 +140,11 @@ async function review(explicit=false){
  try{
   const result=await api('review'+(el('skip').checked?'?skip=1':''));
   if(state?.run||state?.pending)return;
-  plan=result;render(plan.targets);
+  plan=result;render(plan.targets);showDates(plan.timing||[]);
   const info=[plan.reason|| (plan.fresh?'Recent backup available.':'A new backup is required before installation.')];
   if(plan.needs_approval)info.push('A live install will accept the Marketplace warning for the app account.');
   if(plan.held)info.push(plan.held+' waiting for Marketplace approval or verification.');
-  if(plan.delayed)info.push(plan.delayed+' waiting for the delay.');
+  if(plan.delayed)info.push(plan.delayed+' waiting for release timing.');
   if(!plan.targets.length)info.push('No eligible updates to install.');
   if(state.preview)info.push('Preview only is on. Turn it off in Configuration to install.');
   el('note').textContent=(explicit?'Test complete. ':'')+info.join(' ');

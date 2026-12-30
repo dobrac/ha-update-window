@@ -13,7 +13,7 @@ Schedule Home Assistant Core, Supervisor, apps, OS, HACS, Marketplace and other 
 3. Choose **Install**. To review the plan first, enable **Preview only** in Configuration before selecting **Start**. Home Assistant builds the app from this repository on your 64-bit ARM or x86 device. The initial install pulls the Python base image.
 4. Open **Log** to see your update entities. Follow the [configuration and recovery guide](update_window/DOCS.md) to select them and verify your backups.
 
-The default policy waits **48 hours** after first seeing each offer, then starts updates one at a time from **03:00 to 05:00** local time. Each install waits for confirmation of the previous one. There is no nightly count limit. A backup no older than 24 hours is required.
+The default policy waits **48 hours** after the offered version was published, then starts updates one at a time from **03:00 to 05:00** local time. Each install waits for confirmation of the previous one. There is no nightly count limit. A backup no older than 24 hours is required. If the publication time is unavailable, the default fallback waits 48 hours after discovery. [Release sources and fallback settings](update_window/DOCS.md#release-timing).
 
 **New in 0.5.0** — The [Other group](update_window/DOCS.md#automatic-updates) now includes all remaining installable updates by default, even on upgrades. This can include camera software, automation blueprints and NAS packages. Entities labeled as firmware still require explicit selection. Review your exclusions before starting.
 

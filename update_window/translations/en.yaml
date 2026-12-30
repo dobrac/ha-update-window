@@ -9,7 +9,10 @@ configuration:
     name: Maintenance window length (hours)
     description: Start new installs one at a time during this window. A running install can finish later.
   delay_hours:
-    name: Wait after first seeing a version (hours)
+    name: Wait after release publication (hours)
+  unknown_release:
+    name: When the publication time is unavailable
+    description: Observe waits the configured hours from discovery. Hold requires a release date or manual delay override. Immediate skips the delay for undated versions, including failed lookups.
   core_entity:
     name: Home Assistant Core update entity
     description: Set this to the actual Core entity if you renamed it.

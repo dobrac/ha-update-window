@@ -39,6 +39,7 @@ class TestWindow(unittest.TestCase):
         self.enterContext(patch.object(app, "DATA", Path(self.tmp)))
         self.snap = self.enterContext(patch.object(app, "snapshot", side_effect=self.snapshot))
         self.req = self.enterContext(patch.object(app, "request"))
+        self.published = self.enterContext(patch.object(app, "github_published", return_value=None))
 
         self.boot = self.now - timedelta(days=1)
         self.config = dict(state="RUNNING", safe_mode=False, recovery_mode=False, version="2026.12.2")
@@ -218,6 +219,96 @@ class TestWindow(unittest.TestCase):
         self.now += timedelta(hours=2)
         self.tick()
         self.req.assert_not_called()
+
+    def test_release_age_on_first_check_and_cached_after_reload(self):
+        self.opts["delay_hours"] = 48
+        stamp = self.now.timestamp() - 48 * 3600 + 1
+        self.published.return_value = stamp
+        self.tick()
+        self.req.assert_not_called()
+        self.assertEqual(self.published.call_args.args[:2], ("home-assistant/core", "2026.12.2"))
+        app.save(self.journal)
+        self.journal = app.load_journal()
+        self.published.return_value = None
+        self.now += timedelta(seconds=1)
+        self.tick()
+        self.assertEqual(self.journal["pending"]["entity"], CORE)
+        self.assertEqual(self.published.call_count, 1)
+
+    def test_old_release_does_not_wait_again_after_upgrade(self):
+        self.opts["delay_hours"] = 48
+        self.journal["seen"] = {CORE: dict(target=["core", "2026.12.1", "2026.12.2"],
+                                          since=self.now.timestamp())}
+        self.published.return_value = self.now.timestamp() - 7 * 86400
+        self.tick()
+        self.assertEqual(self.journal["pending"]["entity"], CORE)
+
+    def test_provider_time_uses_offset_and_changed_target_resets(self):
+        self.opts["delay_hours"] = 48
+        attrs = self.states[CORE]["attributes"]
+        attrs["release_date"] = "2026-12-24T05:01:00+03:00"
+        panel = app.Panel(self.opts)
+        self.assertEqual(panel.review(False)["targets"][0][0], CORE)
+        self.published.assert_not_called()
+        app.plan(self.snapshot(), self.opts, self.journal)
+        attrs.update(latest_version="2026.12.3", release_date="2026-12-24T05:01:01+03:00")
+        self.tick()
+        self.req.assert_not_called()
+        attrs["release_date"] = "2026-12-28T00:00:00Z"
+        self.tick()
+        self.req.assert_not_called()
+        self.assertGreater(self.journal["seen"][CORE]["published"], self.now.timestamp())
+
+    def test_new_release_replaces_observation_but_never_reuses_previous_date(self):
+        self.opts["delay_hours"] = 48
+        self.tick()
+        self.published.return_value = self.now.timestamp() - 4 * 86400
+        self.assertTrue(app.plan(self.snapshot(), self.opts, self.journal)[0])
+        self.states[CORE]["attributes"]["latest_version"] = "2026.12.3"
+        self.published.return_value = self.now.timestamp() - 3600
+        self.tick()
+        self.req.assert_not_called()
+        self.assertEqual(self.published.call_args.args[1], "2026.12.3")
+
+    def test_release_skip_zero_and_outside_window(self):
+        self.opts["delay_hours"] = 48
+        self.assertTrue(app.Panel(self.opts).review(True)["targets"])
+        self.published.assert_not_called()
+        self.now += timedelta(hours=5)
+        self.published.return_value = self.now.timestamp() - 4 * 86400
+        self.tick()
+        self.req.assert_not_called()
+        self.opts["delay_hours"] = 0
+        self.published.reset_mock()
+        self.tick()
+        self.published.assert_not_called()
+
+    def test_unknown_release_modes_and_manual_override(self):
+        self.opts.update(delay_hours=48, unknown_release="hold")
+        panel = app.Panel(self.opts)
+        review = panel.review(False)
+        self.assertIsNone(review["timing"][0]["due"])
+        self.assertFalse(review["targets"])
+        self.assertTrue(panel.review(True)["targets"])
+        self.opts["unknown_release"] = "immediate"
+        self.assertTrue(panel.review(False)["targets"])
+        self.opts["unknown_release"] = "observe"
+        self.assertFalse(panel.review(False)["targets"])
+        self.published.return_value = self.now.timestamp() - 47 * 3600
+        for policy in ("immediate", "hold", "observe"):
+            self.opts["unknown_release"] = policy
+            review = panel.review(False)
+            self.assertFalse(review["targets"])
+            self.assertEqual(review["timing"][0]["due"], self.now.timestamp() + 3600)
+
+    def test_release_lookup_only_for_selected_offers(self):
+        self.opts.update(delay_hours=48, excluded_entities=[CORE], community_entities=["*"])
+        self.states[HACS]["attributes"]["release_url"] = "https://github.com/org/project/releases/tag/v2"
+        self.published.return_value = app.publication_time("2026-12-19T21:13:25Z")
+        self.tick()
+        self.published.assert_called_once()
+        self.assertEqual(self.published.call_args.args[:2], ("org/project", "v2"))
+        self.assertEqual(self.journal["pending"]["entity"], HACS)
 
     def test_delay_tracks_version(self):
         self.opts["delay_hours"] = 48
@@ -882,6 +973,38 @@ class TestMarketplace(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Marketplace warning not accepted") as thrown:
                 app.request("services/update/install", {"entity_id":HACS})
             self.assertNotIn("private content", str(thrown.exception))
+
+
+class TestReleases(unittest.TestCase):
+    def test_repository_mapping_and_tag_validation(self):
+        attrs = dict(latest_version="1.2")
+        for slug, name in (("OS", "operating-system"), ("supervisor", "supervisor"), ("core", "core")):
+            self.assertEqual(app.github_release(slug, attrs), ("home-assistant/" + name, "1.2"))
+        url = "https://github.com/example/project/releases/tag/v1.2"
+        self.assertEqual(app.github_release(None, dict(attrs, release_url=url)), ("example/project", "v1.2"))
+        for bad in (url + "3", url.replace("github.com", "github.com.example"), url + "/extra"):
+            self.assertIsNone(app.github_release(None, dict(attrs, release_url=bad)))
+
+    def test_no_ambiguous_dates(self):
+        for value in (None, "2026-12-01", "2026-12-01T10:00", "unknown", 123):
+            self.assertIsNone(app.publication_time(value))
+
+    def test_public_lookup_checks_tag_and_caches(self):
+        with patch.object(app, "build_opener") as opener, patch.dict(app._release_cache, clear=True):
+            fetch = opener.return_value.open
+            reply = fetch.return_value.__enter__.return_value
+            data = dict(tag_name="v2", published_at="2026-12-19T21:13:25Z")
+            reply.read.return_value = json.dumps(data)
+            deadline = app.time.monotonic() + 10
+            for _ in range(2):
+                self.assertEqual(app.github_published("org/project", "v2", deadline), 1797714805)
+            fetch.assert_called_once()
+            request = fetch.call_args.args[0]
+            self.assertEqual(request.full_url, "https://api.github.com/repos/org/project/releases/tags/v2")
+            self.assertFalse(request.has_header("Authorization"))
+            self.assertIsNone(app.github_published("org/project", "v3", deadline))
+            fetch.side_effect = TimeoutError()
+            self.assertIsNone(app.github_published("org/project", "v4", deadline))
 
 
 class TestProxy(unittest.TestCase):

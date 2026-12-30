@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0
+
+- Count the update delay from publication using provider timestamps and public GitHub release lookups for matching tags. Older releases can qualify on the first check.
+- Show release dates and delay deadlines in the Web UI.
+- Configure undated updates to wait from discovery (default), stay on hold or skip the delay. The maintenance window, backups and exclusions still apply.
+
 ## 0.5.0
 
 - Enable all installable updates in the Other group by default for scheduled and manual runs. This also applies when upgrading and may include cameras, NAS packages and automation blueprints.

@@ -1,5 +1,5 @@
 name: Update Window
-version: "0.5.0"
+version: "0.6.0"
 slug: update_window
 url: https://github.com/dobrac/ha-update-window
 description: Schedule Home Assistant, app, integration and device updates after a backup.
@@ -16,6 +16,7 @@ options:
   start_hour: 3
   window_hours: 2
   delay_hours: 48
+  unknown_release: observe
   core_entity: update.home_assistant_core_update
   core_policy: stable
   system_entities: ["*"]
@@ -34,6 +35,7 @@ schema:
   start_hour: int(0,23)
   window_hours: int(1,24)
   delay_hours: int(0,720)
+  unknown_release: list(observe|hold|immediate)
   core_entity: str
   core_policy: list(disabled|patch|stable)
   system_entities: [str]

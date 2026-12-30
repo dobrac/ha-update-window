@@ -41,7 +41,7 @@ Open **Update Window → Open Web UI** during a manual or scheduled run. The pan
 
 ## Automatic updates
 
-**Live mode is the default on fresh installs.** Enable **Preview only** before starting if you want to review the plan without calling any actions. Preview counts toward the 48-hour delay. Open **Log** to see detected update IDs, groups, versions and eligibility. Save changes under **Configuration** and restart this app to apply them.
+**Live mode is the default on fresh installs.** Enable **Preview only** before starting if you want to review the plan without calling any actions. Open **Log** to see detected update IDs, groups, versions and eligibility. Save changes under **Configuration** and restart this app to apply them.
 
 | Group | Default behavior |
 | --- | --- |
@@ -53,7 +53,7 @@ Open **Update Window → Open Web UI** during a manual or scheduled run. The pan
 
 For system, community and other updates, a single `"*"` selects all eligible entities, an empty list disables that group, and a list of IDs selects only those IDs. New entities join wildcard groups automatically. Add exact IDs such as `update.mosquitto_broker_update` to `excluded_entities` to keep them out of every group. Firmware has no wildcard option.
 
-**Upgrading to 0.5.0** enables Other updates by default, including for saved configurations without an `other_entities` setting. Check **Web UI → Test run** to review them. Select **Skip the waiting period** for the test to see new offers immediately. The normal delay starts when the app first records each eligible version.
+**Upgrading to 0.5.0** enables Other updates by default, including for saved configurations without an `other_entities` setting. Check **Web UI → Test run** to review them. Select **Skip the waiting period** for the test to see new offers immediately.
 
 The Firmware setting applies to entities Home Assistant labels as firmware. Some integrations expose device updates under Other, even when they change firmware. Use `excluded_entities` for devices that should never update unattended, or set `other_entities: []` to disable the group. Other accepts provider version formats such as build strings and commit IDs. It doesn't request a Core restart on its own.
 
@@ -68,6 +68,7 @@ preview: false
 start_hour: 3
 window_hours: 2
 delay_hours: 48
+unknown_release: observe
 core_entity: update.home_assistant_core_update
 core_policy: stable
 system_entities: ["*"]
@@ -83,9 +84,25 @@ manager_sensor: sensor.backup_backup_manager_state
 acknowledge: 0
 ```
 
+## Release timing
+
+The default delay is 48 elapsed hours from publication of the offered version. A release discovered 47 hours after publication has one hour left. An older release can qualify on the first check. The next install still needs an open window, an idle system and a recent backup.
+
+Open **Web UI → Release dates and delay deadlines** with the delay enabled to see times in your browser's time zone. The log shows deadlines in UTC. The deadline only determines eligibility. It does not schedule an install for that exact minute.
+
+The app reads timezone-aware timestamps from `latest_version_published_at`, `release_datetime`, `release_date` or `published_at` on the update entity. It can also read GitHub's `published_at` for the exact release tag of Core, OS, Supervisor and entities with a matching GitHub release link. This sends the public repository and tag to api.github.com, including during preview or review. It sends no Home Assistant credentials. The app caches the date for the offered version and retries failed lookups after 30 minutes. Entity change times and tag creation dates do not determine publication.
+
+If publication time is unavailable, including during a lookup failure, choose **When the publication time is unavailable** in Configuration.
+
+- `observe` (default) waits the configured hours from first observation of that version. A verified date takes precedence as soon as it becomes available.
+- `hold` waits for a verified publication time. A manual run can still skip the delay.
+- `immediate` skips the age check for undated versions. This can install a new release sooner than intended if the provider is offline.
+
+Setting the delay to zero or skipping it for one run bypasses the age check and GitHub lookup for that run.
+
 ## Scheduling and backups
 
-- New installs can start from 03:00 until just before 05:00 in Home Assistant local time. An install can finish after the window closes. Offers are ordered by age, then entity ID, with Core moved after eligible community updates. OS goes last because a reboot may be needed. Each install must be confirmed before the next starts. There is no nightly count limit. A new version resets the delay.
+- New installs can start from 03:00 until just before 05:00 in Home Assistant local time. An install can finish after the window closes. Offers are ordered by age, then entity ID, with Core moved after eligible community updates. OS goes last because a reboot may be needed. Each install must be confirmed before the next starts. There is no nightly count limit. Each version has its own release time.
 - Configure automatic backups in **Settings → System → Backups**. Include Home Assistant and the apps you want to recover. Verify storage, retention and access to your emergency kit. The app checks the last successful timestamp and the backup manager's idle state. It cannot verify the backup contents or restorability.
 - If the last automatic backup is older than the limit or has never succeeded, the app requests one automatic backup per date at most. It waits for the success sensor before installing. A busy manager, missing sensor, invalid time or unavailable backup status blocks installation. Change both sensor IDs if you renamed them.
 - Independent update systems keep their own schedules. Review any overlapping app auto-updates and automations. This app does not change those settings or bypass Home Assistant restrictions. Review critical fixes manually if the delay would be too long.
