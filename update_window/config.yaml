@@ -1,5 +1,5 @@
 name: Update Window
-version: "0.6.0"
+version: "0.7.0"
 slug: update_window
 url: https://github.com/dobrac/ha-update-window
 description: Schedule Home Assistant, app, integration and device updates after a backup.
@@ -29,6 +29,8 @@ options:
   backup_age_hours: 24
   backup_sensor: sensor.backup_last_successful_automatic_backup
   manager_sensor: sensor.backup_backup_manager_state
+  notification_level: progress
+  mobile_notify: []
   acknowledge: 0
 schema:
   preview: bool
@@ -48,4 +50,6 @@ schema:
   backup_age_hours: int(1,72)
   backup_sensor: str
   manager_sensor: str
+  notification_level: list(progress|summary|problems)
+  mobile_notify: [str]
   acknowledge: int(0,999999)

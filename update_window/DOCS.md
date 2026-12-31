@@ -31,6 +31,29 @@ A manual run opens a one-time window starting immediately, for the configured wi
 
 The saved queue contains only reviewed entities and versions. Newly offered or changed releases cannot join it. Exclusions, firmware selection, skipped versions, backup checks and the same-day retry guard still apply. If the window ends, no more manual installs start. The normal schedule stays independent, including if you stop a manual run during scheduled hours.
 
+## Notifications
+
+Open **Settings → Apps → Update Window → Configuration** and choose **Notifications**. Save and restart Update Window to apply changes.
+
+| Level | Home Assistant | Optional phone notifications |
+| --- | --- | --- |
+| `progress` (default) | Backup status, one running summary, results and alerts | Results and alerts |
+| `summary` | Results and alerts | Results and alerts |
+| `problems` | Alerts only | Alerts only |
+
+The summary updates when a version is confirmed. It shows the confirmed count, percentage and up to 12 recent version changes. If the batch needs a Core restart, completion waits for restart verification. Open the Web UI for live installation percentages.
+
+Install, backup, Marketplace and restart issues have separate notifications. The app requests dismissal in Home Assistant when the relevant check succeeds or a request is cleared. An unresolved issue can update its existing alert without sending another phone notification. Preview and Test run are silent.
+
+### Optional phone alerts
+
+Phone notifications are off by default. In **Developer Tools → Actions**, search for `notify.mobile_app_` and copy the exact action for your phone. Add it to **Companion app notifications**. For example, replace the value below with your own action.
+
+    mobile_notify:
+      - notify.mobile_app_my_phone
+
+Each listed device can receive update names and versions on its lock screen. Remove all entries to turn off phone notifications. Delivery is best effort. Check the app log if a notification fails. [Companion app notification setup](https://companion.home-assistant.io/docs/notifications/notifications-basic/).
+
 ## Reading progress
 
 Open **Update Window → Open Web UI** during a manual or scheduled run. The panel refreshes every four seconds.
@@ -81,6 +104,8 @@ restart_after_community: true
 backup_age_hours: 24
 backup_sensor: sensor.backup_last_successful_automatic_backup
 manager_sensor: sensor.backup_backup_manager_state
+notification_level: progress
+mobile_notify: []
 acknowledge: 0
 ```
 

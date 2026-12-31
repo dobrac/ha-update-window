@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0
+
+- Show one running summary with friendly names, previous and new versions, confirmed percentage and Core restart status.
+- Keep install, backup, Marketplace and restart alerts separate. Clear resolved alerts in Home Assistant.
+- Choose progress, summaries or problems only. Optionally send results and alerts to selected Companion app devices. Phone notifications are off by default.
+
 ## 0.6.0
 
 - Count the update delay from publication using provider timestamps and public GitHub release lookups for matching tags. Older releases can qualify on the first check.

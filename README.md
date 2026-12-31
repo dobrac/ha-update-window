@@ -17,6 +17,8 @@ The default policy waits **48 hours** after the offered version was published, t
 
 **New in 0.5.0** — The [Other group](update_window/DOCS.md#automatic-updates) now includes all remaining installable updates by default, even on upgrades. This can include camera software, automation blueprints and NAS packages. Entities labeled as firmware still require explicit selection. Review your exclusions before starting.
 
+**[Notifications](update_window/DOCS.md#notifications)** show a running summary with version changes and keep problems separate. Choose summaries or alerts only for fewer notifications. Companion app push notifications are optional.
+
 **Live progress.** Open the Web UI to see the percentage of updates confirmed and the current installation percentage when available. [Reading progress](update_window/DOCS.md#reading-progress).
 
 **One Core restart per batch.** The app waits for all eligible updates in the queue, then requests one restart for community updates if still needed. It detects when Core is running again and resumes automatically. [How restart detection works](update_window/DOCS.md#core-restarts).

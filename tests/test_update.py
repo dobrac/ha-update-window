@@ -69,6 +69,120 @@ class TestWindow(unittest.TestCase):
     def tick(self):
         return app.tick(self.opts, self.journal)
 
+    def notices(self, action="persistent_notification/create"):
+        return [c.args[1] for c in self.req.call_args_list if c.args[0] == "services/" + action]
+
+    def test_manual_summary_survives_reload_and_waits_for_restart(self):
+        panel = self.panel()
+        self.opts.update(core_policy="disabled", system_entities=[APP],
+                         mobile_notify=["notify.mobile_app_test"])
+        self.states[HACS]["attributes"]["friendly_name"] = "Weather cards"
+        self.states[APP]["attributes"]["friendly_name"] = "Message broker"
+        app.tick(self.opts, self.journal, command=self.approved(panel))
+        self.confirm(HACS)
+        self.assertIn("1 of 2 confirmed (50%)", self.notices()[-1]["message"])
+        self.tick()
+        self.confirm(APP)
+        self.assertIn("restart pending", self.notices()[-1]["title"])
+        self.assertFalse(self.notices("notify/mobile_app_test"))
+        self.journal = app.load_journal()
+        self.now += timedelta(minutes=1)
+        self.boot = self.now
+        self.tick()
+        self.tick()
+        self.assertEqual({n["notification_id"] for n in self.notices()}, {"update_window_status"})
+        final = self.notices()[-1]
+        self.assertIn("Updates complete", final["title"])
+        for text in ("Manual run", "2 of 2 confirmed (100%)", "Weather cards · 1 → 2",
+                     "Message broker · 1 → 2", "Core restarted"):
+            self.assertIn(text, final["message"])
+        self.assertEqual(len(self.notices("notify/mobile_app_test")), 1)
+
+    def test_summary_mode_scheduled_and_os_hint(self):
+        self.opts.update(notification_level="summary", system_entities=["*"])
+        for entity in (CORE, APP, OS):
+            self.tick()
+            self.confirm(entity)
+        self.assertEqual(len(self.notices()), 1)
+        text = self.notices()[0]["message"]
+        self.assertIn("Scheduled run", text)
+        self.assertIn("3 of 3 confirmed", text)
+        self.assertIn("2026.12.1 → 2026.12.2", text)
+        self.assertIn("host reboot", text)
+        self.assertFalse(any(c.args[0].startswith("services/notify/") for c in self.req.call_args_list))
+
+    def test_install_alert_escalates_without_duplicate_push_and_clears(self):
+        self.opts.update(notification_level="problems", mobile_notify=["notify.mobile_app_test"] * 2)
+        def fail_install(path, *args, **kwargs):
+            if path.endswith("/install"):
+                raise TimeoutError()
+        self.req.side_effect = fail_install
+        with self.assertRaises(TimeoutError):
+            self.tick()
+        self.now += timedelta(minutes=31)
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.notices()), 2)
+        self.assertEqual(len(self.notices("notify/mobile_app_test")), 1)
+        self.assertEqual({n["notification_id"] for n in self.notices()}, {"update_window_install"})
+        self.confirm(CORE)
+        self.assertEqual(self.notices("persistent_notification/dismiss"),
+                         [{"notification_id": "update_window_install"}])
+        self.assertEqual(len(self.notices()), 2)
+
+    def test_unrelated_confirmation_preserves_marketplace_alert(self):
+        self.market_offer()
+        self.opts.update(system_entities=[APP])
+        with patch.object(app, "marketplace", return_value=False):
+            self.tick()
+        self.tick()
+        self.confirm(APP)
+        self.assertEqual([n["notification_id"] for n in self.notices()],
+                         ["update_window_marketplace", "update_window_status"])
+        self.assertFalse(self.notices("persistent_notification/dismiss"))
+        self.states[HACS]["marketplace_accepted"] = True
+        self.tick()
+        self.assertEqual(self.notices("persistent_notification/dismiss"),
+                         [{"notification_id": "update_window_marketplace"}])
+
+    def test_backup_problem_clears_only_after_success(self):
+        self.states[STAMP]["state"] = "unknown"
+        def fail_backup(path, *args, **kwargs):
+            if path.endswith("/create_automatic"):
+                raise TimeoutError()
+        self.req.side_effect = fail_backup
+        with self.assertRaises(TimeoutError):
+            self.tick()
+        self.assertEqual([n["notification_id"] for n in self.notices()],
+                         ["update_window_backup_progress", "update_window_backup"])
+        self.tick()
+        self.assertEqual(len(self.notices()), 2)
+        self.states[STAMP]["state"] = self.now.isoformat()
+        self.tick()
+        self.assertEqual([n["notification_id"] for n in self.notices("persistent_notification/dismiss")],
+                         ["update_window_backup_progress", "update_window_backup"])
+        self.assertEqual(self.journal["pending"]["entity"], CORE)
+
+    def test_notification_failures_do_not_repeat_update(self):
+        self.opts["mobile_notify"] = ["notify.mobile_app_test"]
+        self.tick()
+        self.req.side_effect = TimeoutError()
+        with self.assertLogs(app.LOG, level="WARNING"):
+            self.confirm(CORE)
+        self.tick()
+        self.assertNotIn("pending", app.load_journal())
+        self.assertEqual(sum(c.args[0].endswith("/install") for c in self.req.call_args_list), 1)
+
+    def test_mobile_actions_are_restricted_and_preview_is_quiet(self):
+        for wrong in ("notify.mobile_app_test", ["notify.notify"], ["homeassistant.restart"],
+                      ["notify.mobile_app_x/another"], [1]):
+            with self.assertRaises(ValueError):
+                app.validate(dict(self.opts, mobile_notify=wrong))
+        self.opts.update(mobile_notify=["notify.mobile_app_test"], preview=True)
+        app.notify(self.opts, "Test", "Preview", push=True)
+        self.tick()
+        self.req.assert_not_called()
+
     def test_preview(self):
         self.opts = yaml.safe_load(Path("update_window/config.yaml").read_text())["options"]
         self.opts["preview"] = True

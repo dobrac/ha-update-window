@@ -47,6 +47,12 @@ configuration:
     name: Last successful automatic backup sensor
   manager_sensor:
     name: Backup manager state sensor
+  notification_level:
+    name: Notifications
+    description: Progress updates one running summary. Summary sends results and problems. Problems only sends alerts requiring attention.
+  mobile_notify:
+    name: Companion app notifications
+    description: Optional notify.mobile_app_* actions, one per phone. Phones receive results and alerts only, or just alerts in problems mode.
   acknowledge:
     name: Manual recovery counter
     description: Increase only after resolving an unconfirmed install. This releases the pause and allows a later retry.

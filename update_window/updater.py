@@ -61,6 +61,12 @@ def validate(opts):
         raise ValueError("Invalid Core policy")
     if opts.get("unknown_release", "observe") not in ("observe", "hold", "immediate"):
         raise ValueError("Invalid unknown release policy")
+    devices = opts.get("mobile_notify", [])
+    if not isinstance(devices, list) or not all(
+            isinstance(x, str) and re.fullmatch(r"notify[.]mobile_app_[a-z0-9_]+", x) for x in devices):
+        raise ValueError("Use notify.mobile_app_* actions for mobile notifications")
+    if opts.get("notification_level", "progress") not in ("progress", "summary", "problems"):
+        raise ValueError("Invalid notification level")
     return ids
 
 
@@ -393,14 +399,78 @@ def save(journal):
         os.close(fd)
 
 
-def notify(message):
-    LOG.info("%s", message)
+def notification_text(value):
+    # Home Assistant renders Markdown. Keep provider text on one line.
+    value = " ".join(str(value).split())[:100]
+    return value.translate(str.maketrans({"<": "‹", ">": "›", "[": "(", "]": ")",
+                                         "*": "∗", "`": "’", "!": "！"}))
+
+
+def notify(opts, title, message, *, topic="status", push=False):
+    if opts["preview"]:
+        return
+    level = opts.get("notification_level", "progress")
+    if topic in ("status", "backup_progress") and (
+            level == "problems" or (level == "summary" and not push)):
+        return
+    title = f"Update Window · {title}"
+    LOG.info("%s — %s", title, message)
     try:
         request("services/persistent_notification/create",
-                {"title": "Update Window", "message": message,
-                 "notification_id": "update_window_status"})
+                {"title": title, "message": message, "notification_id": "update_window_" + topic},
+                timeout=5)
     except Exception as exc:
-        LOG.warning("Notification unavailable (%s)", exc)
+        LOG.warning("Home Assistant notification unavailable (%s)", type(exc).__name__)
+    if not push:
+        return
+    for service in dict.fromkeys(opts.get("mobile_notify", [])):
+        try:
+            request("services/notify/" + service.removeprefix("notify."),
+                    {"title": title, "message": message.replace("**", "")[:850]}, timeout=5)
+        except Exception as exc:
+            LOG.warning("Mobile notification unavailable (%s)", type(exc).__name__)
+
+
+def alert(opts, journal, topic, title, message):
+    # Keep problems visible independently of the rolling batch summary.
+    alerts = journal.setdefault("alerts", {})
+    if alerts.get(topic) == title:
+        return
+    notify(opts, title, message, topic=topic, push=topic not in alerts)
+    alerts[topic] = title
+
+
+def resolve(journal, topic):
+    if topic not in journal.get("alerts", {}):
+        return
+    try:
+        request("services/persistent_notification/dismiss",
+                {"notification_id": "update_window_" + topic}, timeout=5)
+        del journal["alerts"][topic]
+    except Exception as exc:
+        LOG.warning("Could not clear %s alert (%s)", topic, type(exc).__name__)
+
+
+def summary(opts, batch, title, detail="", *, final=False):
+    lines = []
+    if batch:
+        kind = "Manual" if "skip" in batch else "Scheduled"
+        count = f"{batch['confirmed']} of {batch['total']} confirmed ({percent(batch)}%)"
+        lines.append(f"**{kind} run · {count}**")
+        changes = batch.get("changes", [])
+        if changes:
+            lines.append("\n".join("- " + item for item in changes[-12:]))
+            if len(changes) > 12:
+                lines.append(f"{len(changes) - 12} earlier changes are in the app log.")
+        if batch.get("core_loaded"):
+            lines.append("The Core upgrade loaded the community updates.")
+        if batch.get("check_reboot"):
+            lines.append("Check Settings → System for a pending host reboot.")
+        if batch.get("manual_restart"):
+            lines.append("Restart Core if needed to load community changes.")
+    if detail:
+        lines.insert(1, detail)
+    notify(opts, title, "\n\n".join(lines), push=final)
 
 
 def manual_open(now, journal):
@@ -503,8 +573,9 @@ def restart_batch(snap, opts, journal, blocked):
         if now.timestamp() - restart["requested"] >= 600 and not restart.get("warned"):
             restart["warned"] = True
             save(journal)
-            notify("Waiting for a fresh Core startup. Check Core logs and restart Core if needed. "
-                   "Update Window will resume automatically when it detects the restart.")
+            alert(opts, journal, "restart", "Core startup unconfirmed",
+                  "No fresh startup detected after 10 minutes. Check Settings → System → Logs → "
+                  "Home Assistant Core. Restart Core if needed. The queue resumes automatically.")
         return False
     if result is None:
         LOG.warning("Waiting for Core health and startup information before restarting")
@@ -520,7 +591,7 @@ def restart_batch(snap, opts, journal, blocked):
     return False
 
 
-def reconcile(snap, opts, journal):
+def reconcile(snap, opts, journal, ready):
     pending = journal["pending"]
     entity = pending["entity"]
     attrs = snap[1].get(entity, {}).get("attributes", {})
@@ -533,16 +604,31 @@ def reconcile(snap, opts, journal):
                 journal["restart"] = dict(since=pending["start"], requested=pending["start"])
             elif opts["restart_after_community"] and entity not in opts["excluded_entities"]:
                 journal["restart"] = dict(since=pending["start"])
+        batch = journal.get("manual") or journal.get("scheduled")
         if confirmed and pending["group"] == "core" and journal.get("restart"):
             config = request("config")
             if not core_ready(config) or config.get("version") != pending["new"]:
                 return
             # This Core upgrade already loaded the preceding integration updates.
             del journal["restart"]
+            if batch:
+                batch["core_loaded"] = True
+        name = pending.get("name", entity)
+        version = notification_text(pending["new"])
+        change = f"{name} · {notification_text(pending.get('old', '?'))} → {version}"
+        if confirmed and batch:
+            batch.setdefault("changes", []).append(change)
+            if pending.get("os"):
+                batch["check_reboot"] = True
+            if pending["group"] == "community" and not opts["restart_after_community"]:
+                batch["manual_restart"] = True
         del journal["pending"]
-        if batch := journal.get("scheduled"):
+        if scheduled := journal.get("scheduled"):
             if confirmed:
-                batch["confirmed"] += 1
+                scheduled["confirmed"] += 1
+                if ready:
+                    scheduled["remaining"] = targets(ready)
+                    scheduled["total"] = scheduled["confirmed"] + len(ready)
             else:
                 journal.pop("scheduled")
         if run := journal.get("manual"):
@@ -553,17 +639,24 @@ def reconcile(snap, opts, journal):
                 if not run["remaining"] and not journal.get("restart"):
                     finish_run(journal, "Run complete.")
         save(journal)
-        result = "reports the requested version" if confirmed else "was acknowledged manually"
-        hint = ""
-        if confirmed and pending["group"] == "community":
-            hint = (" Checking Core startup after the queue." if journal.get("restart")
-                    else " Restart Core if required to load the new code.")
-        elif confirmed and pending["group"] == "system":
-            hint = " Check Settings for any pending reboot."
-        notify(f"{entity} {result} ({pending['new']}).{hint}")
+        resolve(journal, "install")
+        if not confirmed:
+            summary(opts, batch, "Manually acknowledged",
+                    f"{name} · {version} was not verified. Check the installed version.", final=True)
+        elif not batch:
+            notify(opts, "Update confirmed", change)
+        elif batch["confirmed"] == batch["total"] and not journal.get("restart"):
+            summary(opts, batch, "Updates complete", final=True)
+        elif journal.get("restart") and not batch["remaining"]:
+            summary(opts, batch, "Core restart pending",
+                    "Waiting for Core to load the changes. Verification is automatic.")
+        else:
+            summary(opts, batch, "Updates in progress", "Checking the remaining updates.")
     elif not pending.get("warned") and snap[0].timestamp() - pending["start"] >= 1800:
-        notify(f"Paused. {entity} has not confirmed {pending['new']}. Check installation, "
-               "power and any required restart. No further updates until confirmed or acknowledged.")
+        alert(opts, journal, "install", "Update still unconfirmed",
+              f"{pending.get('name', entity)} · {notification_text(pending['new'])} "
+              "has been pending for at least 30 minutes. Check Settings → System → Updates "
+              "and the device. The queue resumes when the version is confirmed.")
         pending["warned"] = True
         save(journal)
 
@@ -595,7 +688,8 @@ def clear_rejection(snap, journal, command, opts):
     journal.pop("scheduled", None)
     finish_run(journal, f"Cleared rejected request for {entity}. Review the queue to run again.")
     save(journal)
-    notify(journal["last_run"])
+    resolve(journal, "install")
+    notify(opts, "Request cleared", journal["last_run"])
 
 
 def scheduled_progress(journal, now, opts, ready, blocker):
@@ -607,8 +701,12 @@ def scheduled_progress(journal, now, opts, ready, blocker):
         if batch["confirmed"] == batch["total"]:
             journal["last_run"] = (f"Scheduled updates complete. {batch['confirmed']} of "
                                    f"{batch['total']} confirmed (100%).")
+        else:
+            summary(opts, batch, "Scheduled run ended", "No further updates are eligible.", final=True)
         journal.pop("scheduled")
     elif not in_window(now, opts) and not waiting_for_core(journal):
+        summary(opts, batch, "Maintenance window closed",
+                "Remaining work will be checked in the next window.", final=True)
         journal.pop("scheduled")
     else:
         batch["status"] = blocker or ("Checking updates." if ready else "Checking Core startup.")
@@ -619,9 +717,10 @@ def scheduled_progress(journal, now, opts, ready, blocker):
 
 def tick(opts, journal, previous_report=None, command=None):
     if command == "stop":
-        if journal.get("manual"):
+        if stopped := journal.get("manual"):
             finish_run(journal, "Manual queue stopped. Any install in progress can finish.")
             save(journal)
+            summary(opts, stopped, "Manual run stopped", "An active install can still finish.", final=True)
         return []
     snap = snapshot()
     if command and command.get("action") == "clear_rejection":
@@ -633,8 +732,10 @@ def tick(opts, journal, previous_report=None, command=None):
     if command and not start_run(snap, opts, journal, command):
         return []
     if journal.get("manual") and (opts["preview"] or not manual_open(now, journal)):
+        expired = journal["manual"]
         finish_run(journal, "Manual window closed.")
         save(journal)
+        summary(opts, expired, "Manual window closed", "Review remaining updates in the Web UI.", final=True)
         return []
     run = journal.get("manual")
     ready, report, reason, fresh = plan(snap, opts, journal, skip_delay=bool(run and run["skip"]))
@@ -657,9 +758,15 @@ def tick(opts, journal, previous_report=None, command=None):
                  "Preview" if opts["preview"] else "Live", opts["start_hour"], opts["window_hours"], "\n".join(report))
     if opts["preview"] is not False:
         return report
+    if fresh:
+        resolve(journal, "backup_progress")
+        resolve(journal, "backup")
+    if "marketplace" in journal.get("alerts", {}) and any(
+            row.get("marketplace_accepted") is True for row in snap[1].values()):
+        resolve(journal, "marketplace")
     processed = bool(journal.get("pending"))
     if processed:
-        reconcile(snap, opts, journal)
+        reconcile(snap, opts, journal, ready)
         if journal.get("pending"):
             return report
         run = journal.get("manual")
@@ -681,6 +788,7 @@ def tick(opts, journal, previous_report=None, command=None):
     if journal.get("restart") and (waiting or not ready):
         if run and not waiting:
             run["status"] = blocker or "Checking whether Core needs a restart."
+        batch = run or journal.get("scheduled")
         if not restart_batch(snap, opts, journal, blocker):
             return report
         if run and not run["remaining"]:
@@ -688,13 +796,17 @@ def tick(opts, journal, previous_report=None, command=None):
         if not run:
             scheduled_progress(journal, now, opts, ready, blocker)
         save(journal)
-        notify("Core restart verified. Update Window has resumed.")
+        resolve(journal, "restart")
+        complete = batch and batch["confirmed"] == batch["total"]
+        summary(opts, batch, "Updates complete" if complete else "Core restart verified",
+                "Core restarted and is running normally.", final=bool(complete))
         return report
     if processed:
         return report
     if run and not reason and not ready:
         finish_run(journal, "No approved versions remain eligible.")
         save(journal)
+        summary(opts, run, "Run ended", "No remaining reviewed versions are eligible.", final=True)
         return report
     if run:
         run["status"] = reason or ("Checking updates." if fresh else "Waiting for a successful backup.")
@@ -704,12 +816,18 @@ def tick(opts, journal, previous_report=None, command=None):
         if journal.get("backup_day", "") < day:
             journal["backup_day"] = day
             save(journal)
-            notify("Requesting an automatic backup. Installation waits for a successful backup.")
+            if opts.get("notification_level", "progress") == "progress":
+                notify(opts, "Waiting for backup",
+                       f"{len(ready)} queued. Installation waits for a successful automatic backup.",
+                       topic="backup_progress")
+                journal.setdefault("alerts", {})["backup_progress"] = "Waiting for backup"
             try:
                 request("services/backup/create_automatic", {}, timeout=1800)
             except Exception:
-                notify("Backup request failed or timed out. Check Settings → System → Backups. "
-                       "A successful backup is required before installation.")
+                resolve(journal, "backup_progress")
+                alert(opts, journal, "backup", "Backup unconfirmed",
+                      "The backup request failed or timed out. Check Settings → System → Backups. "
+                      "Updates wait for a successful backup.")
                 raise
         return report
 
@@ -742,8 +860,9 @@ def tick(opts, journal, previous_report=None, command=None):
         if not verified:
             journal["marketplace_retry_after"] = check[0].timestamp() + 900
             save(journal)
-            notify("Marketplace approval could not be verified. Marketplace updates held for 15 minutes. "
-                   "Review the account in Update Window.")
+            alert(opts, journal, "marketplace", "Marketplace approval pending",
+                  "Approval could not be verified. Marketplace updates are held for 15 minutes. "
+                  "Review the warning in Settings → Marketplace. Other updates can continue.")
             return report
         journal.pop("marketplace_retry_after", None)
         check = preflight()
@@ -758,11 +877,15 @@ def tick(opts, journal, previous_report=None, command=None):
     else:
         window = (now - timedelta(hours=opts["start_hour"])).date().isoformat()
         batch = journal.get("scheduled", {})
-        done = batch["confirmed"] if batch.get("window") == window else 0
-        journal["scheduled"] = dict(window=window, confirmed=done, total=done + len(ready),
-                                    remaining=targets(ready[1:]))
-    journal["pending"] = dict(entity=entity, group=group, new=new, preflight=True, start=check[0].timestamp(),
-                              ack=opts["acknowledge"])
+        if batch.get("window") != window:
+            batch = dict(window=window, confirmed=0)
+        batch.update(total=batch["confirmed"] + len(ready), remaining=targets(ready[1:]))
+        journal["scheduled"] = batch
+    attrs = check[1][entity]["attributes"]
+    name = notification_text(attrs.get("friendly_name") or attrs.get("title") or entity)
+    journal["pending"] = dict(entity=entity, group=group, name=name, old=old, new=new,
+                              os=check[2].get(entity) == "OS", preflight=True,
+                              start=check[0].timestamp(), ack=opts["acknowledge"])
     save(journal)  # Write before the POST. A restart or timeout must never cause a replay.
     LOG.info("Requesting %s %s -> %s", entity, old, new)
     try:
@@ -775,8 +898,12 @@ def tick(opts, journal, previous_report=None, command=None):
             "services/update/install returned HTTP ") else type(exc).__name__
         journal["pending"]["issue"] = detail
         save(journal)
-        notify(f"Could not confirm {entity} {new} ({detail}). Check Home Assistant Core logs. "
-               "Automatic updates paused.")
+        hint = ("Review Marketplace approval in Update Window → Open Web UI."
+                if "Marketplace warning" in detail else
+                "Check Settings → System → Updates and Core logs before retrying.")
+        alert(opts, journal, "install", "Update paused",
+              f"{name} · {notification_text(old)} → {notification_text(new)}\n\n"
+              f"Install unconfirmed ({detail}). {hint} The queue resumes on confirmation.")
         raise
     return report
 
