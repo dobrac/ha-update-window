@@ -49,7 +49,7 @@ configuration:
     name: Backup manager state sensor
   notification_level:
     name: Notifications
-    description: Progress updates one running summary. Summary sends results and problems. Problems only sends alerts requiring attention.
+    description: Summary sends results and alerts by default. Progress adds running updates. Problems sends alerts only.
   mobile_notify:
     name: Companion app notifications
     description: Optional notify.mobile_app_* actions, one per phone. Phones receive results and alerts only, or just alerts in problems mode.

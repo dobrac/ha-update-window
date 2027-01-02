@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1
+
+- Default to Summary notifications for final results and problem alerts. Existing saved notification preferences remain unchanged.
+
 ## 0.7.0
 
 - Show one running summary with friendly names, previous and new versions, confirmed percentage and Core restart status.

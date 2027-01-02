@@ -73,6 +73,7 @@ class TestWindow(unittest.TestCase):
         return [c.args[1] for c in self.req.call_args_list if c.args[0] == "services/" + action]
 
     def test_manual_summary_survives_reload_and_waits_for_restart(self):
+        self.opts["notification_level"] = "progress"
         panel = self.panel()
         self.opts.update(core_policy="disabled", system_entities=[APP],
                          mobile_notify=["notify.mobile_app_test"])
@@ -98,8 +99,23 @@ class TestWindow(unittest.TestCase):
             self.assertIn(text, final["message"])
         self.assertEqual(len(self.notices("notify/mobile_app_test")), 1)
 
+    def test_missing_level_defaults_to_summary(self):
+        del self.opts["notification_level"]
+        self.opts["system_entities"] = [APP]
+        self.states[STAMP]["state"] = "unknown"
+        self.tick()
+        self.states[STAMP]["state"] = self.now.isoformat()
+        self.tick()
+        self.confirm(CORE)
+        self.assertEqual(self.notices(), [])
+        self.tick()
+        self.confirm(APP)
+        self.assertEqual(len(self.notices()), 1)
+        self.assertIn("2 of 2 confirmed", self.notices()[0]["message"])
+
     def test_summary_mode_scheduled_and_os_hint(self):
-        self.opts.update(notification_level="summary", system_entities=["*"])
+        self.assertEqual(self.opts["notification_level"], "summary")
+        self.opts["system_entities"] = ["*"]
         for entity in (CORE, APP, OS):
             self.tick()
             self.confirm(entity)
@@ -146,6 +162,7 @@ class TestWindow(unittest.TestCase):
                          [{"notification_id": "update_window_marketplace"}])
 
     def test_backup_problem_clears_only_after_success(self):
+        self.opts["notification_level"] = "progress"
         self.states[STAMP]["state"] = "unknown"
         def fail_backup(path, *args, **kwargs):
             if path.endswith("/create_automatic"):
@@ -441,7 +458,7 @@ class TestWindow(unittest.TestCase):
         self.tick()
         self.tick()
         self.assertEqual([c.args[0] for c in self.req.call_args_list],
-                         ["services/persistent_notification/create", "services/backup/create_automatic"])
+                         ["services/backup/create_automatic"])
         self.states[STAMP]["state"] = self.now.isoformat()
         self.tick()
         self.assertEqual(self.req.call_args.args[0], "services/update/install")
@@ -1019,6 +1036,7 @@ class TestWindow(unittest.TestCase):
         return panel, command
 
     def test_legacy_recovery_allows_review_without_installing(self):
+        self.opts["notification_level"] = "progress"
         panel, command = self.legacy_rejection()
         self.states[HACS]["marketplace_accepted"] = True
         for bad in (dict(confirmed=False), dict(token="wrong"), dict(start=30), dict(entity=APP)):

@@ -37,11 +37,13 @@ Open **Settings → Apps → Update Window → Configuration** and choose **Noti
 
 | Level | Home Assistant | Optional phone notifications |
 | --- | --- | --- |
-| `progress` (default) | Backup status, one running summary, results and alerts | Results and alerts |
-| `summary` | Results and alerts | Results and alerts |
+| `progress` | Backup status, one running summary, results and alerts | Results and alerts |
+| `summary` (default) | Results and alerts | Results and alerts |
 | `problems` | Alerts only | Alerts only |
 
-The summary updates when a version is confirmed. It shows the confirmed count, percentage and up to 12 recent version changes. If the batch needs a Core restart, completion waits for restart verification. Open the Web UI for live installation percentages.
+Existing installations keep their saved level. To switch from Progress, choose Summary and restart the app.
+
+In Progress mode, the summary updates when a version is confirmed. It shows the confirmed count, percentage and up to 12 recent version changes. If the batch needs a Core restart, completion waits for restart verification. Open the Web UI for live installation percentages.
 
 Install, backup, Marketplace and restart issues have separate notifications. The app requests dismissal in Home Assistant when the relevant check succeeds or a request is cleared. An unresolved issue can update its existing alert without sending another phone notification. Preview and Test run are silent.
 
@@ -104,7 +106,7 @@ restart_after_community: true
 backup_age_hours: 24
 backup_sensor: sensor.backup_last_successful_automatic_backup
 manager_sensor: sensor.backup_backup_manager_state
-notification_level: progress
+notification_level: summary
 mobile_notify: []
 acknowledge: 0
 ```

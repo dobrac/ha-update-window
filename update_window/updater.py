@@ -65,7 +65,7 @@ def validate(opts):
     if not isinstance(devices, list) or not all(
             isinstance(x, str) and re.fullmatch(r"notify[.]mobile_app_[a-z0-9_]+", x) for x in devices):
         raise ValueError("Use notify.mobile_app_* actions for mobile notifications")
-    if opts.get("notification_level", "progress") not in ("progress", "summary", "problems"):
+    if opts.get("notification_level", "summary") not in ("progress", "summary", "problems"):
         raise ValueError("Invalid notification level")
     return ids
 
@@ -409,7 +409,7 @@ def notification_text(value):
 def notify(opts, title, message, *, topic="status", push=False):
     if opts["preview"]:
         return
-    level = opts.get("notification_level", "progress")
+    level = opts.get("notification_level", "summary")
     if topic in ("status", "backup_progress") and (
             level == "problems" or (level == "summary" and not push)):
         return
@@ -816,7 +816,7 @@ def tick(opts, journal, previous_report=None, command=None):
         if journal.get("backup_day", "") < day:
             journal["backup_day"] = day
             save(journal)
-            if opts.get("notification_level", "progress") == "progress":
+            if opts.get("notification_level", "summary") == "progress":
                 notify(opts, "Waiting for backup",
                        f"{len(ready)} queued. Installation waits for a successful automatic backup.",
                        topic="backup_progress")
